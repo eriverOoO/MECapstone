@@ -8,7 +8,7 @@ import cv2
 from cardvision.config import load_config, DEFAULT_PATH
 from cardvision.control import Controller, MockActuator
 from cardvision.logging_utils import RunLogger
-from cardvision.models import Status
+from cardvision.models import CardPose, Status
 from cardvision.sources import VideoSource, CameraSource, PiCameraSource
 from cardvision.ui import WINDOW, choose_file, debug_mosaic, overlay
 from cardvision.vision.pipeline import VisionPipeline
@@ -27,7 +27,9 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--recursive",action="store_true",help="Include batch subfolders (group summaries by first subfolder)")
     parser.add_argument("--save-annotated",action="store_true",help="Opt in to saving annotated results for images/batch")
     parser.add_argument("--labels",help="Optional per-image truth JSON for batch accuracy")
+    parser.add_argument("--profile",help="Optional source/background evaluation profile for --batch")
     parser.add_argument("--config",default=str(DEFAULT_PATH))
+    parser.add_argument("--background",help="Empty-stage reference image from the same fixed camera view")
     parser.add_argument("--headless",action="store_true")
     parser.add_argument("--simulate-acks",action="store_true",help="Explicitly auto-ACK mock actions; does not modify video")
     parser.add_argument("--save-failures",action="store_true",help="Opt in to writing UNKNOWN frame images")
@@ -36,8 +38,8 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     args=parser.parse_args(argv)
     if args.max_frames < 0:
         parser.error("--max-frames must be nonnegative")
-    if (args.recursive or args.labels) and not args.batch:
-        parser.error("--recursive and --labels require --batch")
+    if (args.recursive or args.labels or args.profile) and not args.batch:
+        parser.error("--recursive, --labels and --profile require --batch")
     if args.batch and (args.simulate_acks or args.max_frames or args.save_failures):
         parser.error("Batch processes independent images; --simulate-acks/--max-frames/--save-failures are video options")
     return args
@@ -45,10 +47,17 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
 
 def run(args: argparse.Namespace) -> int:
     cfg=load_config(args.config)
+    stage_calibrated = cfg["orientation"].get("stage_calibrated", True)
+    review_only = cfg.get("recognition", {}).get("enabled", False) or not stage_calibrated
+    if review_only and args.simulate_acks:
+        raise ValueError("Vision review mode does not support --simulate-acks")
+    if args.background:
+        cfg["card"]["background"]["reference_image"]=str(Path(args.background).expanduser().resolve())
+        cfg["card"]["background"]["enabled"]=True
     output=Path(args.output) if args.output else ROOT/cfg["output"]["directory"]
     if args.batch:
         destination=run_batch(args.batch,output,cfg,recursive=args.recursive,
-                              save_annotated=args.save_annotated,labels_path=args.labels)
+                              save_annotated=args.save_annotated,labels_path=args.labels,profile_path=args.profile)
         print(f"Batch results: {destination}")
         print((destination/"summary.json").read_text(encoding="utf-8"))
         return 0
@@ -62,7 +71,13 @@ def run(args: argparse.Namespace) -> int:
     source=None
     logger=None
     try:
-        source = PiCameraSource(cfg["input"]["width"]) if args.picamera else CameraSource(args.camera,cfg["input"]["width"]) if args.camera is not None else VideoSource(path)
+        width = cfg["input"]["width"]
+        if args.picamera:
+            source = PiCameraSource(width, cfg["input"].get("height"))
+        elif args.camera is not None:
+            source = CameraSource(args.camera, width)
+        else:
+            source = VideoSource(path)
         still_image=isinstance(source,VideoSource) and source.is_image
         if args.save_annotated and not still_image:
             raise ValueError("--save-annotated requires an image or --batch")
@@ -81,6 +96,7 @@ def run(args: argparse.Namespace) -> int:
         force_step=False
         deadline=time.monotonic()
         last_failure=-10**9
+        last_printed_pose = None
         if not args.headless:
             cv2.namedWindow(WINDOW,cv2.WINDOW_NORMAL)
         print(f"Metadata log: {logger.path}")
@@ -92,7 +108,7 @@ def run(args: argparse.Namespace) -> int:
                 accepted=controller.acknowledge(*event)
                 logger.event("ack",command_id=event[0],success=event[1],accepted=accepted,state=controller.state)
                 pipeline.reset()  # first new observation must settle after motion
-            if not still_image:
+            if not still_image and not review_only:
                 controller.tick()
             if controller.state == "ERROR":
                 actuator.clear()
@@ -110,7 +126,7 @@ def run(args: argparse.Namespace) -> int:
                 else:
                     frame,obs=pipeline.process_image(raw) if still_image else pipeline.process(raw,index,timestamp)
                     force_step=False
-                    command=None if still_image else controller.observe(obs)
+                    command=None if still_image or review_only else controller.observe(obs)
                     if command:
                         actuator.submit(command)
                         logger.event("command",**command.record(),frame=index,timestamp=timestamp)
@@ -120,8 +136,12 @@ def run(args: argparse.Namespace) -> int:
                         print(json.dumps(obs.record()))
                         if args.save_annotated:
                             print(f"Annotated image: {logger.snapshot(overlay(frame,obs,controller,cfg,True,1,1.,still_image=True),obs)}")
+                    elif args.headless and obs.stable_card_pose is not None and obs.stable_card_pose != last_printed_pose:
+                        last_printed_pose = obs.stable_card_pose
+                        print(json.dumps({"frame": index, "stable_card_pose": last_printed_pose.value}), flush=True)
                     processed+=1
-                    if (args.save_failures or cfg["output"]["save_failures"]) and obs.status==Status.UNKNOWN and index-last_failure>=cfg["output"]["failure_interval_frames"]:
+                    unknown = obs.card_pose == CardPose.UNKNOWN if obs.card_pose is not None else obs.status == Status.UNKNOWN
+                    if (args.save_failures or cfg["output"]["save_failures"]) and unknown and index-last_failure>=cfg["output"]["failure_interval_frames"]:
                         failure_view=overlay(frame,obs,controller,cfg,True,1,1.,still_image=True) if still_image else frame
                         logger.snapshot(failure_view,obs)
                         last_failure=index
@@ -191,9 +211,11 @@ def run(args: argparse.Namespace) -> int:
             if not paused and time.monotonic()>=deadline:
                 need_frame=True
                 deadline=time.monotonic()+stride/source.fps/speed
-        logger.event("run_end",processed_frames=processed,state="IMAGE_REVIEW" if still_image else controller.state,reason=obs.reason if still_image and obs else controller.reason,
+        state = "IMAGE_REVIEW" if still_image else "VISION_REVIEW" if not stage_calibrated else controller.state
+        reason = obs.reason if obs and (still_image or not stage_calibrated) else controller.reason
+        logger.event("run_end",processed_frames=processed,state=state,reason=reason,
                      pending_command=controller.pending.record() if controller.pending else None)
-        print(f"Processed {processed} frames; state={'IMAGE_REVIEW' if still_image else controller.state}; reason={obs.reason if still_image and obs else controller.reason}")
+        print(f"Processed {processed} frames; state={state}; reason={reason}")
         return 0
     finally:
         if source:

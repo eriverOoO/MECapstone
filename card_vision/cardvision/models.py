@@ -11,6 +11,16 @@ class Status(str, Enum):
     UNKNOWN = "UNKNOWN"
 
 
+class CardPose(str, Enum):
+    FRONT_UP = "FRONT_UP"
+    FRONT_DOWN = "FRONT_DOWN"
+    FRONT_LEFT = "FRONT_LEFT"
+    FRONT_RIGHT = "FRONT_RIGHT"
+    BACK_VERTICAL = "BACK_VERTICAL"
+    BACK_HORIZONTAL = "BACK_HORIZONTAL"
+    UNKNOWN = "UNKNOWN"
+
+
 class Action(str, Enum):
     FLIP = "FLIP"
     ROTATE_180 = "ROTATE_180"
@@ -32,7 +42,16 @@ class Observation:
     status: Status = Status.UNKNOWN
     card_detected: bool = False
     chip_detected: bool = False
+    chip_presence: str = "UNKNOWN"
+    card_image_box: Any = None
+    chip_source_center: Any = None
+    chip_source_polygon: Any = None
+    card_axis_angle_deg: float | None = None
+    chip_direction_deg: float | None = None
+    orientation_status: str = "UNKNOWN"
+    chip_candidates: list = field(default_factory=list)
     card_score: float = 0.0
+    card_method: str = "none"
     score: float = 0.0
     reason: str = "no_card"
     card_quad: Any = None
@@ -45,6 +64,9 @@ class Observation:
     rejected_chips: list[dict] = field(default_factory=list)
     processing_ms: float = 0.0
     debug: dict[str, Any] = field(default_factory=dict, repr=False)
+    chip_image_side: str | None = None
+    card_pose: CardPose | None = None
+    stable_card_pose: CardPose | None = None
 
     @property
     def card_class(self) -> str:
@@ -54,12 +76,23 @@ class Observation:
     def card_label(self) -> str:
         return CARD_CLASSES[self.status][1]
 
+    @property
+    def visible_face(self) -> str:
+        return {"PRESENT":"CHIP_SIDE", "NOT_DETECTED":"NO_CHIP_OBSERVED"}.get(self.chip_presence,"UNKNOWN")
+
     def record(self) -> dict:
         """Metadata only; never serialize source pixels or card text."""
-        return {"frame": self.frame, "timestamp": self.timestamp,
+        record = {"frame": self.frame, "timestamp": self.timestamp,
                 "status": self.status.value, "card_detected": self.card_detected,
                 "card_class":self.card_class,"card_label":self.card_label,
                 "chip_detected": self.chip_detected, "card_score": self.card_score,
+                "chip_presence":self.chip_presence,"visible_face":self.visible_face,
+                "card_image_box":self.card_image_box,"chip_source_center":self.chip_source_center,
+                "chip_source_polygon":self.chip_source_polygon,"chip_image_side":self.chip_image_side,
+                "card_axis_angle_deg":self.card_axis_angle_deg,"chip_direction_deg":self.chip_direction_deg,
+                "orientation_status":self.orientation_status if self.status==Status.UNKNOWN else self.status.value,
+                "chip_candidates":self.chip_candidates,
+                "card_method":self.card_method,
                 "score": self.score, "reason": self.reason,
                 "card_quad": self.card_quad.tolist() if self.card_quad is not None else None,
                 "inspection_roi": self.inspection_roi,
@@ -67,6 +100,10 @@ class Observation:
                 "expected_chip_regions":self.expected_chip_regions,"rejected_chips":self.rejected_chips,
                 "chip_box": self.chip_box, "chip_center": self.chip_center,
                 "chip_relative": self.chip_relative, "processing_ms": self.processing_ms}
+        if self.card_pose is not None:
+            record["card_pose"] = self.card_pose.value
+            record["stable_card_pose"] = self.stable_card_pose.value if self.stable_card_pose is not None else None
+        return record
 
 
 @dataclass(frozen=True)

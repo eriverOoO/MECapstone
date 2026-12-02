@@ -68,9 +68,13 @@ class VideoSource:
 
 
 class CameraSource:
-    def __init__(self, device: int, width: int):
+    def __init__(self, device: int, width: int, *, low_latency: bool = False, height: int | None = None):
         self.cap = cv2.VideoCapture(device)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        if height is not None:
+            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        if low_latency:
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if not self.cap.isOpened():
             self.cap.release()
             raise OSError(f"Cannot open camera {device}")
@@ -93,12 +97,14 @@ class CameraSource:
 
 class PiCameraSource:
     """Optional adapter; requires Picamera2 on Raspberry Pi OS."""
-    def __init__(self, width: int):
+    def __init__(self, width: int, height: int | None = None, *, low_latency: bool = False):
         from picamera2 import Picamera2
         import time
         self.camera = Picamera2()
         # Picamera2 RGB888 arrays use B,G,R byte order for OpenCV.
-        self.camera.configure(self.camera.create_video_configuration(main={"size": (width, width * 3 // 4), "format": "RGB888"}))
+        self.camera.configure(self.camera.create_video_configuration(
+            main={"size": (width, height if height is not None else width * 3 // 4), "format": "RGB888"},
+            queue=not low_latency))
         self.camera.start()
         self.index, self.fps, self.started = 0, 30.0, time.monotonic()
 
