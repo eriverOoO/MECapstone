@@ -2,6 +2,8 @@
 
 녹화 영상·단일 이미지에서 카드와 IC 접점을 검출하고, 카드 방향과 필요한 기구 동작을 시각화하는 Python/OpenCV 프로젝트입니다. 파일 입력·비전 처리·동작 판단을 분리해 PC에서 검증한 후 Raspberry Pi와 실제 카메라에 연결할 수 있도록 구성했습니다.
 
+Windows의 Launch Pi Connect.cmd에서 영상과 카드 판별 결과를 함께 볼 수 있습니다. [설치 및 지연 비교](pi_connect/README.md)
+
 ## 실행
 
 Python 3.10 이상을 사용합니다. Windows PowerShell 예시:

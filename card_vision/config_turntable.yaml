@@ -1,0 +1,65 @@
+# Camera-facing six-state classification on the reflective turntable.
+input:
+  width: 960
+  height: 540                  # Picamera2 capture, same aspect ratio as Pi Connect
+  max_dimension: 960
+  rotation: 0                  # clockwise: 0, 90, 180, 270
+  mirror: false
+  stride: 1
+card:
+  fixed_roi: null               # optional stage SEARCH window [x, y, width, height]
+  roi_padding_fraction: 0.10    # extra margin per side; not a card-edge constraint
+  reflective_stage: true
+  min_area_fraction: 0.020
+  max_area_fraction: 0.115      # exclude the turntable/hopper perimeter
+  aspect_ratio: 1.586
+  aspect_tolerance: 0.20
+  normalized_width: 384
+  min_score: 0.60
+  background:
+    enabled: true                # fallback only when edge-based card detection fails
+    reference_image: null        # optional empty-stage photo; use --background PATH
+    luminance_delta: 18.0         # OpenCV Lab L units (0..255)
+    chroma_delta: 14.0            # Lab a/b distance; OR brightness difference
+    neutral_chroma_max: 18.0      # auto-estimation only on a neutral-looking ROI rim
+    min_rectangularity: 0.80
+chip:
+  hsv_lower: [6, 13, 40]
+  hsv_upper: [42, 255, 255]
+  min_area_fraction: 0.008
+  max_area_fraction: 0.033
+  min_score: 0.60
+  ambiguity_margin: 0.10
+  contact_edge_thresholds: [10, 25] # contact seams on low-contrast camera frames
+  position_filter: true
+  expected_region: [0.12, 0.32, 0.32, 0.58] # x1,y1,x2,y2 in the normalized card
+  position_margin: [0.02, 0.04]             # extra x/y tolerance; 180deg counterpart is automatic
+  edge_candidates: true                   # recover contact borders on same-color backgrounds
+  large_wide_filter: true                  # reject only when BOTH loose limits are exceeded
+  large_wide_area_min: 0.028               # >=2.8% of normalized card image
+  large_wide_aspect_min: 1.50              # AND width/height >=1.50
+quality:
+  min_blur_variance: 3.0
+  min_brightness: 14.0         # allow a dark card back; clipping is checked separately
+  max_brightness: 238.0
+  max_clipped_fraction: 0.30
+  max_motion: 10.0
+orientation:
+  report_pose: true
+  stage_calibrated: false
+  inlet: right                 # used after stage calibration
+  image_to_stage: [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+  max_axis_angle_deg: 25
+  center_dead_zone: 0.22
+stability:
+  frames: 5                   # consecutive processed observations, not UI redraws
+control:
+  max_flips: 1
+  max_rotations: 1
+  max_recheck_frames: 120
+  action_timeout_seconds: 15
+  observation_timeout_seconds: 20
+output:
+  directory: outputs
+  save_failures: false         # opt-in: may contain card details
+  failure_interval_frames: 60

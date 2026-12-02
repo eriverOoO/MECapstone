@@ -14,6 +14,32 @@ def load_config(path: str | Path = DEFAULT_PATH) -> dict:
             raise ValueError(f"Missing configuration section: {section}")
     if cfg["input"]["rotation"] not in (0, 90, 180, 270):
         raise ValueError("input.rotation must be 0, 90, 180 or 270")
+    height = cfg["input"].get("height")
+    if height is not None and (type(height) is not int or height < 1):
+        raise ValueError("input.height must be null or a positive integer")
+    maximum=cfg["input"].get("max_dimension")
+    if maximum is not None and (not isinstance(maximum,int) or isinstance(maximum,bool) or maximum<64):
+        raise ValueError("input.max_dimension must be null or an integer >=64")
+    recognition=cfg.setdefault("recognition",{})
+    if not isinstance(recognition,dict) or not isinstance(recognition.setdefault("enabled",False),bool):
+        raise ValueError("recognition.enabled must be boolean")
+    if recognition["enabled"]:
+        model=recognition.get("model_path")
+        if not isinstance(model,str) or not model.strip():
+            raise ValueError("recognition.model_path is required when enabled")
+        if not Path(model).is_absolute():
+            recognition["model_path"]=str((Path(path).resolve().parent/model).resolve())
+        for key,default in (("chip_threshold",.5),("card_threshold",.5),("chip_uncertain_threshold",0.),("ambiguity_margin",.15)):
+            value=recognition.setdefault(key,default)
+            if not isinstance(value,(int,float)) or isinstance(value,bool) or not math.isfinite(value) or not 0<=value<=1:
+                raise ValueError(f"recognition.{key} must be in [0,1]")
+        if recognition["chip_uncertain_threshold"]>recognition["chip_threshold"] or recognition["ambiguity_margin"]<0:
+            raise ValueError("Invalid recognition uncertainty thresholds")
+    for section, key, default in (("card", "reflective_stage", False),
+                                  ("orientation", "report_pose", False),
+                                  ("orientation", "stage_calibrated", True)):
+        if not isinstance(cfg[section].setdefault(key, default), bool):
+            raise ValueError(f"{section}.{key} must be boolean")
     if cfg["orientation"]["inlet"] not in ("right", "left", "up", "down"):
         raise ValueError("orientation.inlet must be right/left/up/down")
     for value in (cfg["input"]["width"], cfg["input"]["stride"], cfg["stability"]["frames"],
@@ -53,7 +79,30 @@ def load_config(path: str | Path = DEFAULT_PATH) -> dict:
     if (not isinstance(padding,(int,float)) or isinstance(padding,bool)
             or not math.isfinite(padding) or not 0 <= padding <= .50):
         raise ValueError("roi_padding_fraction must be between 0 and 0.50")
+    background=cfg["card"].setdefault("background",{})
+    if not isinstance(background,dict):
+        raise ValueError("card.background must be a mapping")
+    if not isinstance(background.setdefault("enabled",True),bool):
+        raise ValueError("card.background.enabled must be boolean")
+    reference=background.setdefault("reference_image",None)
+    if reference is not None:
+        if not isinstance(reference,str) or not reference.strip():
+            raise ValueError("card.background.reference_image must be a path string or null")
+        if not Path(reference).is_absolute():
+            background["reference_image"]=str((Path(path).resolve().parent/reference).resolve())
+    for key,default in (("luminance_delta",18.),("chroma_delta",14.),("neutral_chroma_max",18.)):
+        value=background.setdefault(key,default)
+        if not isinstance(value,(int,float)) or isinstance(value,bool) or not math.isfinite(value) or not 0<value<256:
+            raise ValueError(f"card.background.{key} must lie between 0 and 256")
+    value=background.setdefault("min_rectangularity",.80)
+    if not isinstance(value,(int,float)) or isinstance(value,bool) or not math.isfinite(value) or not .5<=value<=1:
+        raise ValueError("card.background.min_rectangularity must be in [0.5,1]")
     chip = cfg["chip"]
+    thresholds = chip.get("contact_edge_thresholds", (35, 100))
+    if (not isinstance(thresholds, (list, tuple)) or len(thresholds) != 2
+            or any(type(value) is not int for value in thresholds)
+            or not 0 < thresholds[0] < thresholds[1] <= 255):
+        raise ValueError("chip.contact_edge_thresholds must be two increasing integers in [1,255]")
     for key in ("position_filter","edge_candidates","large_wide_filter"):
         if not isinstance(chip.setdefault(key,True),bool):
             raise ValueError(f"chip.{key} must be boolean")

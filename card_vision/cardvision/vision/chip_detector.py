@@ -53,7 +53,7 @@ class ChipDetector:
                 if inner.size < 20:
                     continue
                 # Interior contact seams: uniform gold logos do not earn a high score.
-                seam_edges = cv2.Canny(inner, 35, 100)
+                seam_edges = cv2.Canny(inner, *self.cfg.get("contact_edge_thresholds", (35, 100)))
                 density = np.count_nonzero(seam_edges)/inner.size
                 texture = min(1., density/.10) if density < .35 else .15
                 lines = cv2.HoughLinesP(seam_edges, 1, np.pi/180, threshold=max(6,min(bw,bh)//5),

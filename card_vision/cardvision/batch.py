@@ -11,6 +11,7 @@ from .models import Status
 from .sources import IMAGE_EXTENSIONS, read_image, write_image
 from .ui import overlay, suggested_action
 from .vision.pipeline import VisionPipeline
+from .evaluation_profile import load_profile,source_rule
 
 
 def load_image_labels(path: Path | None) -> dict[str, dict]:
@@ -63,7 +64,8 @@ def summarize_images(rows: list[dict], labels: dict[str, dict]) -> dict:
 
 
 def run_batch(folder: str | Path, output: str | Path, cfg: dict, *, recursive: bool = False,
-              save_annotated: bool = False, labels_path: str | Path | None = None) -> Path:
+              save_annotated: bool = False, labels_path: str | Path | None = None,
+              profile_path: str | Path | None = None) -> Path:
     """Process every supported file once, continuing after individual bad files."""
     root, base = Path(folder).resolve(), Path(output).resolve()
     if not root.is_dir():
@@ -77,6 +79,21 @@ def run_batch(folder: str | Path, output: str | Path, cfg: dict, *, recursive: b
                    key=lambda p:p.relative_to(root).as_posix().casefold())
     if not files:
         raise ValueError(f"No supported images in {folder}")
+    profile=load_profile(profile_path)
+    excluded=[]
+    selected=[]
+    for path in files:
+        name=path.relative_to(root).as_posix()
+        rule=source_rule(name,profile)
+        if rule["include"]:
+            selected.append(path)
+        else:
+            excluded.append({"file":name,**rule})
+    selection={"profile":profile,"discovered_images":len(files),"included_images":len(selected),
+               "excluded_images":len(excluded),"excluded":excluded}
+    files=selected
+    if not files:
+        raise ValueError("No images remain after applying the evaluation profile")
     run = base/("batch_"+datetime.now().strftime("%Y%m%d_%H%M%S")+"_"+uuid.uuid4().hex[:8])
     run.mkdir(parents=True,exist_ok=False)
     pipeline = VisionPipeline(cfg)
@@ -85,10 +102,12 @@ def run_batch(folder: str | Path, output: str | Path, cfg: dict, *, recursive: b
         started = time.perf_counter()
         relative = path.relative_to(root)
         row = {"file":relative.as_posix(), "group":relative.parts[0] if len(relative.parts)>1 else "(root)",
+               "dataset_group":source_rule(relative.as_posix(),profile)["group"],
                "input_width":None, "input_height":None, "processed_width":None, "processed_height":None,
                "card_detected":None, "chip_detected":None, "card_quad":None, "card_box":None, "inspection_roi":None,
                "chip_box":None, "chip_polygon":None, "chip_image_box":None, "chip_center":None, "chip_relative":None,
-               "status":"UNKNOWN", "suggested_action":"RECHECK", "score":None, "card_score":None,
+               "status":"UNKNOWN", "card_class":"UNKNOWN", "card_label":"판단 보류", "card_method":"none",
+               "suggested_action":"RECHECK", "score":None, "card_score":None,
                "reason":"decode_failed", "processing_ms":None, "total_ms":None,
                "annotated_path":None, "error":None, "annotation_error":None}
         try:
@@ -102,6 +121,8 @@ def run_batch(folder: str | Path, output: str | Path, cfg: dict, *, recursive: b
             row["suggested_action"] = suggested_action(obs.status)
             if obs.card_quad is not None:
                 row["card_box"] = list(cv2.boundingRect(obs.card_quad.astype("float32")))
+            elif obs.card_image_box is not None:
+                row["card_box"] = list(obs.card_image_box)
             if obs.chip_polygon is not None:
                 row["chip_image_box"] = list(cv2.boundingRect(obs.chip_polygon.astype("float32")))
         except (OSError, ValueError, cv2.error) as error:
@@ -123,9 +144,12 @@ def run_batch(folder: str | Path, output: str | Path, cfg: dict, *, recursive: b
     summary = summarize_images(rows,labels)
     groups = sorted({row["group"] for row in rows})
     summary["by_group"] = {group:summarize_images([r for r in rows if r["group"]==group],labels) for group in groups}
+    summary["by_dataset_group"]={group:summarize_images([r for r in rows if r["dataset_group"]==group],labels)
+                                 for group in sorted({r["dataset_group"] for r in rows})}
+    summary["selection"]={key:value for key,value in selection.items() if key not in ("profile","excluded")}
     summary["unmatched_labels"] = sorted(set(labels)-{row["file"] for row in rows})
     summary["note"] = "Unlabelled detection rates are not accuracy. Still images do not provide temporal stability or motion evidence."
-    report = {"mode":"batch_images", "config":cfg,
+    report = {"mode":"batch_images", "config":cfg,"selection":selection,
               "coordinates":{"card_quad/card_box/chip_polygon/chip_image_box/chip_center":"processed image pixels before the UI panel",
                              "chip_box":"normalized card pixels; may be a weak candidate when chip_detected=false",
                              "chip_relative":"normalized card coordinates in [0,1]"},
@@ -138,4 +162,5 @@ def run_batch(folder: str | Path, output: str | Path, cfg: dict, *, recursive: b
         for row in rows:
             writer.writerow({k:json.dumps(v,ensure_ascii=False) if isinstance(v,(list,tuple,dict)) else v for k,v in row.items()})
     (run/"summary.json").write_text(json.dumps(summary,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf-8")
+    (run/"selection.json").write_text(json.dumps(selection,ensure_ascii=False,indent=2),encoding="utf-8")
     return run
