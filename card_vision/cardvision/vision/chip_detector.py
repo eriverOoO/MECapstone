@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import cv2
 import numpy as np
-from .chip_position import expected_regions, position_allowed
+from .chip_position import expected_regions, position_allowed, position_confirmed
 from .chip_geometry import oversized_and_wide
 
 
@@ -22,7 +22,7 @@ class ChipDetector:
 
             self.learned = LearnedChip(cfg["learned_model"])
 
-    def detect(self, card: np.ndarray) -> tuple[list[ChipCandidate], dict]:
+    def detect(self, card: np.ndarray, *, weak_outline: bool = False) -> tuple[list[ChipCandidate], dict]:
         hsv = cv2.cvtColor(card, cv2.COLOR_BGR2HSV)
         gray = cv2.cvtColor(card, cv2.COLOR_BGR2GRAY)
         gold = cv2.inRange(hsv, np.array(self.cfg["hsv_lower"]), np.array(self.cfg["hsv_upper"]))
@@ -38,10 +38,14 @@ class ChipDetector:
             borders=cv2.Canny(cv2.GaussianBlur(gray,(3,3),0),40,110)
             debug["chip_edges"]=borders
             branches.append((borders,.6,"edge"))
+            if self.learned is not None and self.cfg.get("contact_verification", False):
+                fine_borders = cv2.Canny(cv2.GaussianBlur(gray, (3, 3), 0), 18, 54)
+                branches.append((fine_borders, .6, "edge_low_contrast"))
         rejected=[]
         for mask, metallic_bonus, method in branches:
-            joined = mask if method=="edge" else cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5,5), np.uint8))
-            contours, _ = cv2.findContours(joined, cv2.RETR_LIST if method=="edge" else cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            edge_method = method.startswith("edge")
+            joined = mask if edge_method else cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5,5), np.uint8))
+            contours, _ = cv2.findContours(joined, cv2.RETR_LIST if edge_method else cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             for contour in contours:
                 x,y,bw,bh = cv2.boundingRect(contour)
                 fraction = bw*bh/(w*h)
@@ -51,7 +55,7 @@ class ChipDetector:
                 if not .60 < aspect < 1.85 or x < 5 or y < 5 or x+bw > w-5 or y+bh > h-5:
                     continue
                 fill = cv2.contourArea(contour)/(bw*bh)
-                if fill < (.70 if method=="edge" else .6):
+                if fill < (.70 if edge_method else .6):
                     continue
                 patch = gray[y:y+bh, x:x+bw]
                 inner = patch[max(2,bh//8):bh-max(2,bh//8), max(2,bw//8):bw-max(2,bw//8)]
@@ -66,7 +70,7 @@ class ChipDetector:
                 line_count = 0 if lines is None else len(lines)
                 pattern = min(1., line_count/4)
                 score = float(.15*metallic_bonus + .20*min(1.,fill) + .30*texture + .35*pattern)
-                if texture < .2 or line_count < 2:
+                if texture < .2 or line_count < 2 or method == "edge_low_contrast":
                     score = min(score, .49)
                 candidate = ChipCandidate((x,y,bw,bh), score, method)
                 reject_reason=None
@@ -80,6 +84,11 @@ class ChipDetector:
                                      "area_fraction":fraction,"aspect_ratio":aspect,
                                      "reason":reject_reason})
                     continue
+                if method == "edge_low_contrast":
+                    if (not position_confirmed(candidate.box, gray.shape, self.cfg)
+                            or self.learned.patch_score(gray, candidate.box) < self.learned.threshold + .18):
+                        continue
+                    candidate.score = max(self.cfg["min_score"] + .10, candidate.score)
                 # Deduplicate branches detecting the same physical region.
                 def overlap(other: ChipCandidate) -> bool:
                     ox,oy,ow,oh=other.box
@@ -91,14 +100,38 @@ class ChipDetector:
                 elif candidate.score > duplicate.score:
                     candidates.remove(duplicate)
                     candidates.append(candidate)
+        if self.learned is not None and self.cfg.get("contact_verification", False):
+            ranked = sorted(candidates, key=lambda candidate: candidate.score, reverse=True)[:5]
+            for candidate in ranked:
+                if not position_confirmed(candidate.box, gray.shape, self.cfg):
+                    continue
+                model_score = self.learned.patch_score(gray, candidate.box)
+                debug.setdefault("contact_verification", []).append((candidate.box, candidate.score, model_score))
+                if weak_outline and model_score <= -3.5:
+                    # A recovered outline can include a signature panel or printed code.
+                    # Strong disagreement puts the candidate on hold; the dense scan can verify it.
+                    candidate.score = min(candidate.score, self.cfg["min_score"] * .95)
+                elif model_score >= self.learned.threshold + .18 and candidate.score >= .44:
+                    candidate.score = max(candidate.score, self.cfg["min_score"] + .10)
         candidates.sort(key=lambda c:c.score, reverse=True)
         minimum = self.cfg["min_score"]
         ambiguous = len(candidates) > 1 and candidates[0].score - candidates[1].score < self.cfg["ambiguity_margin"]
-        if self.learned is not None and (not candidates or candidates[0].score < minimum or ambiguous):
-            matches = self.learned.detect(gray, accept_box=lambda box: position_allowed(box, card.shape, self.cfg))
+        verify = self.cfg.get("contact_verification", False)
+        outside = candidates and not position_confirmed(candidates[0].box, gray.shape, self.cfg)
+        if self.learned is not None and (not candidates or candidates[0].score < minimum or ambiguous or (verify and outside)):
+            regions = expected_regions(self.cfg) if verify else ()
+            matches = self.learned.detect(gray, accept_box=lambda box: position_allowed(box, card.shape, self.cfg),
+                                          search_regions=regions)
             debug["learned_chip_proposals"] = matches
+            if verify:
+                confirmed = [match for match in matches if position_confirmed(match[0], gray.shape, self.cfg)]
+                if confirmed:
+                    matches = confirmed
             if matches and (len(matches) == 1 or matches[0][1] - matches[1][1] >= .25):
                 candidates = [ChipCandidate(matches[0][0], max(minimum, .75), "learned_hog")]
+            elif verify and matches and not candidates:
+                # A visible but ambiguous contact cannot establish that the back is showing.
+                candidates = [ChipCandidate(matches[0][0], minimum * .95, "learned_hog_ambiguous")]
         for x1,y1,x2,y2 in expected_regions(self.cfg):
             cv2.rectangle(preview,(round(x1*w),round(y1*h)),(round(x2*w),round(y2*h)),(220,100,220),1)
         for item in rejected:

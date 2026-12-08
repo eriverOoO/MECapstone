@@ -11,6 +11,7 @@ card:
   fixed_roi: null               # optional stage SEARCH window [x, y, width, height]
   roi_padding_fraction: 0.10    # extra margin per side; not a card-edge constraint
   reflective_stage: true
+  contour_recovery: true        # recover faint outlines in color or against the empty-stage reference
   min_area_fraction: 0.020
   max_area_fraction: 0.115      # exclude the turntable/hopper perimeter
   aspect_ratio: 1.586
@@ -26,6 +27,7 @@ card:
     min_rectangularity: 0.80
 chip:
   learned_model: models/rig_chip.npz # trained contact detector; null uses only the image rules
+  contact_verification: true   # verify low-contrast contact candidates inside the configured regions
   hsv_lower: [6, 13, 40]
   hsv_upper: [42, 255, 255]
   min_area_fraction: 0.008

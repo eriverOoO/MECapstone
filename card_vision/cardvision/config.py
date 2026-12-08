@@ -47,6 +47,8 @@ def load_config(path: str | Path = DEFAULT_PATH) -> dict:
         if recognition["chip_uncertain_threshold"]>recognition["chip_threshold"] or recognition["ambiguity_margin"]<0:
             raise ValueError("Invalid recognition uncertainty thresholds")
     for section, key, default in (("card", "reflective_stage", False),
+                                  ("card", "contour_recovery", False),
+                                  ("chip", "contact_verification", False),
                                   ("orientation", "report_pose", False),
                                   ("orientation", "stage_calibrated", True)):
         if not isinstance(cfg[section].setdefault(key, default), bool):
