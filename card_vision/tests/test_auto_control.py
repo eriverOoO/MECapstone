@@ -17,7 +17,7 @@ class FakeMotors:
     def __init__(self):
         self.turns, self.stops = [], []
 
-    def turn(self, motor, direction, degrees, limit_factor):
+    def turn(self, motor, direction, degrees, limit_factor, stop="time"):
         nominal = round(degrees * MS_PER_DEG)
         self.turns.append((motor, direction, degrees))
         return {"id": len(self.turns), "nominal_ms": nominal, "limit_ms": round(nominal * limit_factor)}
@@ -120,6 +120,38 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(h.motors.stops, [1])
         h.c.handle_event({"event": "done", "id": 1, "outcome": "STOPPED", "run_ms": 100}, h.t)
         self.assertEqual((h.c.state, h.c.reason), ("ERROR", "check_table_direction_calibration"))
+
+    def test_held_angle_never_counts_as_a_stable_alignment(self):
+        h = Harness(gripper_axis_deg=90, table_positive_image_sign=1, card_present_frames=3)
+        h.frame(angle=90)                 # one real sample at the target...
+        for _ in range(6):
+            h.frame(card=False)           # ...then the card is not seen (held, not re-measured)
+        h.assertState("WAIT_POSE")
+        self.assertEqual(h.c.reason, "waiting_for_card_outline")
+        for angle in (90, 90, 90):
+            h.frame(angle=angle)          # fresh detections do align
+        h.assertState("ALIGNED")
+
+    def test_camera_turns_are_marked_vision_and_can_be_aborted(self):
+        h = Harness(gripper_axis_deg=90, table_positive_image_sign=1, card_present_frames=2)
+        calls = []
+        real_turn = h.motors.turn
+        h.motors.turn = lambda *args, **kwargs: calls.append(kwargs.get("stop")) or real_turn(*args, **kwargs)
+        h.frame(angle=55)
+        h.frame(angle=55)
+        self.assertEqual(calls, ["vision"])
+        h.c.abort_camera_move("vision_paused", h.t)
+        self.assertEqual(h.motors.stops, [1])
+        self.assertEqual((h.c.state, h.c.reason), ("ERROR", "vision_paused"))
+
+    def test_no_done_deadline_without_frames(self):
+        h = Harness(gripper_axis_deg=90, table_positive_image_sign=1, card_present_frames=2)
+        h.frame(angle=55)
+        h.frame(angle=55)
+        h.c.check_deadline(h.t + 1.0)
+        h.assertState("MOVING")
+        h.c.check_deadline(h.t + 1000.0)
+        self.assertEqual((h.c.state, h.c.reason), ("ERROR", "no_done"))
 
     def test_disabled_does_nothing(self):
         h = Harness()
@@ -293,7 +325,11 @@ class ServerMotorsReconnectTests(unittest.TestCase):
     def start_server(self, port=0):
         import threading
         from cardvision.motors import CommandServer, FakeArduino, MotorBus, load_motor_config
-        server = CommandServer(MotorBus(FakeArduino(3), load_motor_config()), "127.0.0.1", port)
+        arduino = FakeArduino(3)
+        arduino.arm_known = True  # as if the arm had been sent home (the table needs it up)
+        bus = MotorBus(arduino, load_motor_config())
+        bus.arm_angle["align"] = 180
+        server = CommandServer(bus, "127.0.0.1", port)
         thread = threading.Thread(target=lambda: [server.poll(0.005) for _ in iter(
             lambda: server.shutdown_requested, True)], daemon=True)
         thread.start()
@@ -313,7 +349,7 @@ class ServerMotorsReconnectTests(unittest.TestCase):
         from cardvision.auto import ServerMotors
         server, thread = self.start_server()
         port = server.port
-        motors = ServerMotors(f"127.0.0.1:{port}", retry_seconds=0.1)
+        motors = ServerMotors(f"127.0.0.1:{port}", retry_seconds=0.1, vision_motors=["table"])
         self.wait_events(motors, ["connected", "auto"])
         server.handle(json.dumps({"cmd": "auto", "on": True}))
         self.assertEqual(motors.turn("table", 1, 10.0, 1.0)["motor"], "table")

@@ -48,12 +48,49 @@ class SilentLink:
         return "silent"
 
 
+def home_arm(arduino, clock, turn_id=60000):
+    """Send the arm home like an operator after boot (the table refuses to turn before that)."""
+    arduino.send(f"MOVE {turn_id} 2 180 15")
+    clock.t += 0.7 + 0.5 + 0.01
+    lines = arduino.poll()
+    assert lines == [f"ACK {turn_id}", f"DONE {turn_id} 2 REACHED 1200 180"], lines
+
+
 class FakeArduinoTests(unittest.TestCase):
     """The fake must behave like CardMotors.ino v8: timing, interlocks and the kill switch."""
 
     def setUp(self):
         self.clock = Clock()
         self.arduino = FakeArduino(3, self.clock)
+        home_arm(self.arduino, self.clock)
+
+    def test_table_refused_while_the_arm_position_is_unknown(self):
+        fresh = FakeArduino(3, self.clock)  # just booted: the arm may be anywhere
+        fresh.send("TURN 1 0 1 1000")
+        self.assertEqual(fresh.poll(), ["NAK 1 NOT_RELEASED"])
+        home_arm(fresh, self.clock, 2)
+        fresh.send("TURN 3 0 1 1000")
+        self.assertEqual(fresh.poll(), ["ACK 3"])
+        fresh.send("STOP 3")
+        self.clock.t += 1.0
+        fresh.poll()
+        fresh.press_kill(True)  # limp after a kill: unknown again
+        fresh.press_kill(False)
+        self.clock.t += 0.2
+        fresh.send("RESET")
+        fresh.send("TURN 4 0 1 1000")
+        self.assertEqual(fresh.poll(), ["ESTOP 1", "ESTOP 0", "NAK 4 NOT_RELEASED"])
+
+    def test_reboot_keeps_the_kill_latch_and_forgets_the_arm(self):
+        a = self.arduino
+        a.send("ESTOP")
+        a.reboot()
+        a.send("PING")
+        self.assertEqual(a.poll(), ["ESTOP 1", "BOOT8 3 ESTOP 1", "READY8 3 ESTOP 1"])
+        self.clock.t += 0.2
+        a.send("RESET")
+        a.send("TURN 1 0 1 1000")
+        self.assertEqual(a.poll(), ["ESTOP 0", "NAK 1 NOT_RELEASED"])
 
     def test_timeout_reports_done_after_arm_ramp_and_settle(self):
         self.arduino.send("TURN 5 0 1 1000")
@@ -113,8 +150,11 @@ class FakeArduinoTests(unittest.TestCase):
         a.send("RESET")  # too soon: the switch must read closed for 100 ms
         self.clock.t += 0.2
         a.send("RESET")
-        a.send("TURN 3 0 1 1000")
-        self.assertEqual(a.poll(), ["NAK 0 ESTOP_ACTIVE", "ESTOP 0", "ACK 3"])
+        a.send("TURN 3 0 1 1000")  # the arm went limp: unknown until it is sent home again
+        self.assertEqual(a.poll(), ["NAK 0 ESTOP_ACTIVE", "ESTOP 0", "NAK 3 NOT_RELEASED"])
+        home_arm(a, self.clock)
+        a.send("TURN 4 0 1 1000")
+        self.assertEqual(a.poll(), ["ACK 4"])
 
     def test_software_estop(self):
         a = self.arduino
@@ -136,6 +176,11 @@ class BusTests(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
         self.bus = MotorBus(FakeArduino(3, self.clock), CFG, self.clock)
+        self.home()
+
+    def home(self):
+        self.bus.move("align", "home")
+        self.assertEqual([e["event"] for e in self.run_for(1.3)], ["ack", "done"])
 
     def run_for(self, seconds: float, step: float = 0.1) -> list[dict]:
         """Poll like motor_server's loop does (the poll also sends the heartbeat)."""
@@ -212,9 +257,39 @@ class BusTests(unittest.TestCase):
 
     def test_no_watchdog_without_heartbeat(self):
         arduino = FakeArduino(3, self.clock)  # e.g. Serial Monitor tests: nobody sends HB
+        home_arm(arduino, self.clock)
         arduino.send("TURN 1 0 1 3000")
         self.clock.t += 5.0
         self.assertEqual(arduino.poll(), ["ACK 1", "DONE 1 0 TIMEOUT 3000"])
+
+    def test_table_refused_until_the_arm_is_homed(self):
+        bus = MotorBus(FakeArduino(3, self.clock), CFG, self.clock)
+        with self.assertRaisesRegex(CommandError, "move it home"):
+            bus.turn("table", 1, ms=500)
+        bus.turn("flip", 1, ms=500)  # the flip is the firmware's call (NOT_HELD), not refused here
+
+    def test_arduino_reboot_fails_motions_and_forgets_the_arm(self):
+        turn = self.bus.turn("table", 1, ms=5000)
+        self.bus.poll()
+        self.bus.link.reboot()
+        events = self.bus.poll()
+        self.assertEqual([(e["event"], e.get("reason")) for e in events],
+                         [("failed", "arduino_reboot"), ("reboot", None)])
+        self.assertEqual(events[0]["id"], turn["id"])
+        self.assertFalse(self.bus.status()[0]["busy"])
+        with self.assertRaisesRegex(CommandError, "move it home"):
+            self.bus.turn("table", 1, ms=500)
+
+    def test_lost_done_sends_stop_and_forgets_the_arm(self):
+        link = SilentLink()
+        bus = MotorBus(link, CFG, self.clock)
+        move = bus.move("align", "hold")
+        bus.turns[move["id"]]["acked"] = True
+        self.clock.t += move["nominal_ms"] / 1000 + 2.5
+        events = bus.poll()
+        self.assertEqual((events[0]["event"], events[0]["reason"]), ("failed", "no_done"))
+        self.assertIn(f"STOP {move['id']}", link.sent)
+        self.assertIsNone(bus.arm_angle["align"])
 
     def test_kill_switch_events_and_refusals(self):
         self.bus.turn("table", 1, ms=5000)
@@ -231,11 +306,15 @@ class BusTests(unittest.TestCase):
         self.clock.t += 0.2
         self.bus.reset()
         self.assertEqual(self.bus.poll(), [{"event": "estop", "on": False}])
+        with self.assertRaisesRegex(CommandError, "move it home"):  # limp during the kill
+            self.bus.turn("table", 1, ms=500)
+        self.home()
         self.bus.turn("table", 1, ms=500)
 
     def test_no_ack_fails_and_frees_the_motor(self):
         link = SilentLink()
         bus = MotorBus(link, CFG, self.clock)
+        bus.arm_angle["align"] = 180  # pretend homed: this test is about the ACK
         bus.turn("table", 1, ms=1000)
         self.clock.t += 1.5
         events = bus.poll()
@@ -267,6 +346,8 @@ class ServerTests(unittest.TestCase):
         self.thread.start()
         self.client = MotorClient(f"127.0.0.1:{self.server.port}")
         self.seen = []
+        home = self.client.request({"cmd": "move", "motor": "align", "pos": "home"})["turn"]
+        self.wait_for("done", home["id"])
 
     def serve(self):
         while self.running and not self.server.shutdown_requested:
@@ -299,6 +380,7 @@ class ServerTests(unittest.TestCase):
         self.assertFalse(status["estop"])
 
     def test_auto_mode_locks_manual_moves_and_stop_all_ends_it(self):
+        self.assertTrue(self.client.request({"cmd": "vision", "motors": ["table"]})["ok"])  # the camera process
         self.assertTrue(self.client.request({"cmd": "auto", "on": True})["auto"])
         manual = self.client.request({"cmd": "turn", "motor": "table", "deg": 90, "dir": 1})
         self.assertIn("auto mode is on", manual["error"])
@@ -307,6 +389,23 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(self.client.request({"cmd": "stop"})["ok"])
         self.assertEqual(self.wait_for("done", auto["turn"]["id"])["outcome"], "STOPPED")
         self.assertFalse(self.client.request({"cmd": "status"})["auto"])
+
+    def test_only_the_camera_process_sends_auto_moves(self):
+        self.assertTrue(self.client.request({"cmd": "auto", "on": True})["auto"])
+        auto = self.client.request({"cmd": "turn", "motor": "table", "deg": 90, "dir": 1, "source": "auto"})
+        self.assertIn("vision client", auto["error"])
+
+    def test_malformed_values_are_refused_not_fatal(self):
+        for request in ({"cmd": "turn", "motor": "table", "dir": "x", "ms": 500},
+                        {"cmd": "turn", "motor": "table", "dir": 1, "ms": float("nan")},
+                        {"cmd": "turn", "motor": "table", "dir": 1, "ms": float("inf")},
+                        {"cmd": "turn", "motor": "table", "dir": 1, "deg": 90, "limit_factor": "big"},
+                        {"cmd": "stop", "id": "abc"}, {"cmd": "move", "motor": "align", "angle": "up"},
+                        {"cmd": "turn", "motor": "table", "dir": 1, "ms": 500, "source": "robot"}):
+            with self.subTest(request=request):
+                self.assertFalse(self.client.request(request)["ok"])
+        self.assertTrue(self.thread.is_alive())
+        self.assertTrue(self.client.request({"cmd": "status"})["ok"])
 
     def test_bad_json_and_unknown_command(self):
         self.client.sock.sendall(b"not json\n")

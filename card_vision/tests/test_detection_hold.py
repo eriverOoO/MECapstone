@@ -45,6 +45,13 @@ class StabilizerHoldTests(unittest.TestCase):
         s.reset()
         self.assertEqual(s.update(U), U)
 
+    def test_a_changed_card_is_not_bridged(self):
+        s = Stabilizer(3, U, hold_frames=5)
+        for p in (DOWN, DOWN, DOWN):
+            s.update(p)
+        self.assertEqual(s.update(U, hold=False), U)  # e.g. card_off_axis: the card moved
+        self.assertFalse(s.holding)
+
     def test_turntable_profile_bridges_gaps(self):
         cfg = load_config("config_turntable.yaml")
         self.assertGreater(cfg["stability"]["hold_frames"], 0)

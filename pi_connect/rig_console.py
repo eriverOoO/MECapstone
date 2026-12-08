@@ -291,6 +291,8 @@ class RigPanel(Panel):
         elif message.get("event") == "estop":
             self.console.set_light("arduino", WARN if message["on"] else OK,
                                    "비상정지 걸림" if message["on"] else "킬 해제됨")
+        elif message.get("event") == "reboot":
+            self.console.set_light("arduino", WARN, "아두이노 재시작: 팔을 home으로 보낸 뒤 회전")
         elif message.get("event") == "disconnected":
             self.console.set_light("arduino", BAD, "모터 서버 연결 끊김")
 
@@ -301,7 +303,7 @@ class Console:
         self.root = root
         self.session: Session | None = None
         self.events: queue.Queue = queue.Queue()
-        self.mode, self.profiles, _preview, project_dir = load_settings()
+        self.mode, self.profiles, self.preview, project_dir = load_settings()  # preview: kept for Pi Connect
         profile = self.profiles[self.mode]
         self.target_kind = tk.StringVar(root, value="pi" if profile.get("host") and profile.get("user") else "sim")
         self.host = tk.StringVar(root, value=profile.get("host", ""))
@@ -415,9 +417,12 @@ class Console:
         return {"host": self.host.get(), "user": self.user.get(), "port": self.port.get(), "source": ""}
 
     def save_settings(self) -> None:
-        self.profiles[self.mode] = {**self.profiles.get(self.mode, {}), **self.fields()}
+        # connections.json is shared with Pi Connect: change only what this window edits, and keep
+        # Pi Connect's bind address ("source") and preview choice.
+        edited = {key: value for key, value in self.fields().items() if key != "source"}
+        self.profiles[self.mode] = {**self.profiles.get(self.mode, {}), **edited}
         APP_DATA.mkdir(parents=True, exist_ok=True)
-        write_json(APP_DATA / "connections.json", {"mode": self.mode, "profiles": self.profiles, "preview": "vision",
+        write_json(APP_DATA / "connections.json", {"mode": self.mode, "profiles": self.profiles, "preview": self.preview,
                                                    "project_dir": self.project_dir.get().strip()})
 
     def toggle(self) -> None:

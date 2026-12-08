@@ -80,6 +80,16 @@ class ManualVisionTurnsTests(unittest.TestCase):
         self.assertEqual(manual.turns, {})
         self.assertEqual(motors.reports[0]["stop_reason"], "failed_no_ack")
 
+    def test_vision_paused_stops_and_reports_every_turn(self):
+        motors = RecordingMotors()
+        manual = ManualVisionTurns(SETTINGS, motors)
+        manual.handle_event(turn_event(), 0.0)
+        manual.handle_event({"event": "ack", "id": 7}, 0.02)
+        manual.abort_all("vision_paused", 0.5)
+        self.assertEqual(motors.stops, [7])
+        self.assertEqual(manual.turns, {})
+        self.assertEqual(motors.reports[0]["stop_reason"], "vision_paused")
+
     def test_card_never_seen_falls_back_to_calibrated_time(self):
         motors = RecordingMotors()
         manual = ManualVisionTurns(SETTINGS, motors)
@@ -104,6 +114,9 @@ class ServerCameraStopTests(unittest.TestCase):
         self.thread.start()
         self.address = f"127.0.0.1:{self.server.port}"
         self.panel = MotorClient(self.address)
+        self.seen = []
+        home = self.panel.request({"cmd": "move", "motor": "align", "pos": "home"})["turn"]
+        self.wait_for("done", id=home["id"])  # the table turns only once the arm is known to be up
         self.seen = []
 
     def serve(self):

@@ -3,12 +3,14 @@
 // Serial protocol v8, 115200 baud, one command per line.
 //
 //   PING                                -> READY8 <motor count> ESTOP <0|1>
+//   (at power-up / reset, unsolicited)  -> BOOT8 <motor count> ESTOP <0|1>
 //   HB                                  host heartbeat, no reply (see Safety)
 //   TURN <id> <motor> <dir> <max_ms>    continuous motors (0 table, 1 flip)
 //   MOVE <id> <motor> <angle> <step_ms> positional motor (2 align arm), 0..180 deg
 //        -> ACK <id> | NAK <id> ARGS|BUSY|TYPE|ESTOP|NOT_HELD|NOT_RELEASED|ARM_BUSY
 //        later: DONE <id> <motor> TIMEOUT|STOPPED|REACHED|ESTOP|HOST_LOST <run_ms> [<angle>]
 //   STOP <id> / STOP                    ramp that motion / every motion down (normal stop)
+//        STOP <id> for a motion that is no longer running -> NAK <id> NOT_RUNNING
 //   ESTOP                               software kill: same as the kill switch (latched)
 //   RESET                               clear the kill latch -> ESTOP 0 | NAK 0 ESTOP_ACTIVE
 //   anything else                       -> ERR_UNKNOWN
@@ -18,7 +20,9 @@
 // - Kill switch (mandatory): normally-closed button between KILL_PIN and GND. Pressed, or a
 //   broken wire, reads HIGH -> every servo gets the neutral pulse and is detached at once,
 //   motions end with DONE ... ESTOP, and all motion commands get NAK ESTOP until the switch
-//   is released AND the host sends RESET. Use a latching mushroom switch, and wire its second
+//   is released AND the host sends RESET. The latch is stored in EEPROM, so a reset or power
+//   cycle of the board (e.g. reopening the serial port) does not clear it; only RESET does.
+//   Use a latching mushroom switch, and wire its second
 //   contact in series with the servo supply (UBEC +) so power is cut even if this code hangs.
 // - Every TURN stops by itself at <max_ms>, even if the Pi goes silent.
 // - Heartbeat: after the first HB line, the host must send some line at least every
@@ -27,8 +31,10 @@
 //   Not latched: the next command works again. Without any HB (e.g. Serial Monitor tests)
 //   the watchdog stays off.
 // - Interlocks (from the original sketch): the flip plate turns only while the arm holds the
-//   card (arm at HOLD_DEG, attached); the table turns only while the arm is up (HOME_DEG);
+//   card (arm at HOLD_DEG, attached); the table turns only while the arm is known to be up
+//   (HOME_DEG) -- after boot or a kill its position is unknown, so send MOVE home first;
 //   the arm moves only while table and flip are idle.
+#include <EEPROM.h>
 #include <Servo.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +55,8 @@ constexpr unsigned long MAX_TURN_MS = 60000;
 constexpr uint8_t KILL_PIN = 2;             // NC kill switch to GND (INPUT_PULLUP: HIGH = kill)
 constexpr unsigned long KILL_CLEAR_MS = 100; // switch must read closed this long before RESET works
 constexpr unsigned long HOST_TIMEOUT_MS = 1000; // host sends HB every 250 ms
+constexpr int LATCH_ADDR = 0;               // EEPROM byte: LATCH_ON = kill latched
+constexpr uint8_t LATCH_ON = 0xA5;
 
 constexpr uint8_t HOME_DEG = 180;           // arm up: card free (ALIGN_START_DEGREES)
 constexpr uint8_t HOLD_DEG = 0;             // arm down: card held (ALIGN_END_DEGREES)
@@ -97,7 +105,7 @@ void enter(Motion& motion, Phase next) {
 
 bool idle(uint8_t motor) { return motions[motor].phase == Phase::Idle; }
 bool armHolds() { return armKnown && armAngle == HOLD_DEG && idle(ARM) && servos[ARM].attached(); }
-bool armUp() { return idle(ARM) && (!armKnown || armAngle == HOME_DEG); }
+bool armUp() { return idle(ARM) && armKnown && armAngle == HOME_DEG; }  // unknown is not up
 bool killInput() { return digitalRead(KILL_PIN) == HIGH; }
 
 void writeOffset(uint8_t motor, int offset) {
@@ -161,6 +169,7 @@ void kill() {
   armKnown = false;  // the arm may be pushed anywhere while limp
   if (!killLatched) {
     killLatched = true;
+    EEPROM.update(LATCH_ADDR, LATCH_ON);  // survive a board reset until RESET
     Serial.println(F("ESTOP 1"));
   }
 }
@@ -178,6 +187,7 @@ void reset() {
     return;
   }
   killLatched = false;
+  EEPROM.update(LATCH_ADDR, 0);
   Serial.println(F("ESTOP 0"));
 }
 
@@ -450,7 +460,13 @@ void setup() {
   pinMode(KILL_PIN, INPUT_PULLUP);
   Serial.begin(115200);
   killClearSince = millis();
-  if (killInput()) killLatched = true;  // never start live with the switch pressed
+  // never start live with the switch pressed, or with a kill that was not RESET before a reboot
+  if (killInput() || EEPROM.read(LATCH_ADDR) == LATCH_ON) killLatched = true;
+  if (killInput()) EEPROM.update(LATCH_ADDR, LATCH_ON);
+  // tell the host the board restarted: its idea of motions and the arm angle is stale now
+  Serial.print(F("BOOT8 "));
+  Serial.print(MOTOR_COUNT);
+  Serial.println(killLatched ? F(" ESTOP 1") : F(" ESTOP 0"));
 }
 
 void loop() {

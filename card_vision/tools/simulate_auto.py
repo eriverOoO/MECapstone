@@ -81,9 +81,9 @@ class BusMotors:
     def __init__(self, bus: MotorBus):
         self.bus = bus
 
-    def turn(self, motor, direction, degrees, limit_factor):
+    def turn(self, motor, direction, degrees, limit_factor, stop="time"):
         return self.bus.turn(motor, direction, degrees=degrees, limit_factor=limit_factor, source="auto",
-                             stop="vision" if limit_factor > 1 else "time")
+                             stop=stop)
 
     def move(self, motor, position):
         return self.bus.move(motor, position, source="auto")

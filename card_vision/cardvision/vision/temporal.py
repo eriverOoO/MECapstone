@@ -9,7 +9,9 @@ class Stabilizer:
     hold_frames: a card lying on the stage cannot vanish between two frames, so up to this many
     consecutive "unknown" observations (a missed detection, glare, motion blur) keep the last
     stable value instead of clearing it. A different known value still needs `frames` agreeing
-    observations, and a longer gap still clears the result.
+    observations, and a longer gap still clears the result. Callers pass hold=False for an
+    unknown that means the card itself changed (moved off axis, chip at the centre), which
+    clears the result at once instead of showing a stale pose.
     """
 
     def __init__(self, frames: int, unknown: Status | CardPose = Status.UNKNOWN, hold_frames: int = 0):
@@ -32,8 +34,8 @@ class Stabilizer:
         self.history.clear()
         self.stable, self.gap = self.unknown, 0
 
-    def update(self, status: Status | CardPose) -> Status | CardPose:
-        if status == self.unknown and self.stable != self.unknown and self.gap < self.hold_frames:
+    def update(self, status: Status | CardPose, hold: bool = True) -> Status | CardPose:
+        if hold and status == self.unknown and self.stable != self.unknown and self.gap < self.hold_frames:
             self.gap += 1
             return self.stable  # a dropped detection, not a card that disappeared
         self.gap = 0

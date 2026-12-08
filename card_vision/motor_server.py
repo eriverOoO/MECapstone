@@ -75,16 +75,23 @@ def main(argv=None) -> int:
         threading.Thread(target=simulated_camera, daemon=True,
                          args=(device, f"127.0.0.1:{server.port}", "table", cfg["motors"]["table"]["index"],
                                camera_stop)).start()
+    status = 0
     try:
         while not server.shutdown_requested:
             server.poll(0.005)
     except KeyboardInterrupt:
         pass
+    except OSError as error:  # USB unplugged / serial fault: the firmware heartbeat stops the motors
+        print(f"motor_server: serial link lost: {error}", file=sys.stderr, flush=True)
+        status = 1
     finally:
         camera_stop.set()
         server.close()
-        device.close()  # real link sends STOP before closing
-    return 0
+        try:
+            device.close()  # real link sends STOP before closing
+        except OSError:
+            pass
+    return status
 
 
 if __name__ == "__main__":

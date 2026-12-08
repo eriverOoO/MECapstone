@@ -9,6 +9,9 @@ from .temporal import Stabilizer
 from .chip_position import expected_regions, position_confirmed
 from ..sources import read_image
 
+# Pose reasons that mean the card itself moved, so the pose hold must not bridge them.
+POSE_CHANGED_REASONS = frozenset({"card_off_axis", "chip_near_center", "degenerate_card"})
+
 
 class VisionPipeline:
     def __init__(self, cfg: dict):
@@ -262,7 +265,10 @@ class VisionPipeline:
                 chip = obs.chip_center if calibrated else obs.chip_source_center
                 obs.card_pose, obs.pose_reason = classify_pose(quad, chip, obs.chip_presence, self.cfg["orientation"])
             if not still_image:
-                obs.stable_card_pose = self.pose_stabilizer.update(obs.card_pose)
+                # Bridge only dropouts (missed card, glare, blur, motion); an unknown caused by the
+                # card's own geometry means it was bumped or is turning, so the old pose is stale.
+                obs.stable_card_pose = self.pose_stabilizer.update(
+                    obs.card_pose, hold=obs.pose_reason not in POSE_CHANGED_REASONS)
                 obs.pose_held = self.pose_stabilizer.holding
         obs.processing_ms=(time.perf_counter()-started)*1000
         return frame, obs

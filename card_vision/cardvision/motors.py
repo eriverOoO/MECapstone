@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections import deque
 import glob
 import json
+import math
 from pathlib import Path
 import selectors
 import socket
@@ -25,6 +26,7 @@ import time
 from typing import Callable
 
 READY = "READY8"
+BOOT = "BOOT8"           # unsolicited after an Arduino reset
 HEARTBEAT_S = 0.25        # MotorBus sends HB this often
 HOST_TIMEOUT_S = 1.0      # firmware stops every motion after this much host silence
 DIRECTIONS = {1: "forward", -1: "reverse"}
@@ -39,11 +41,16 @@ NAK_TEXT = {
     "estop": "kill switch / ESTOP is active",
     "not_held": "the align arm must hold the card (move it to hold) before flipping",
     "not_released": "the align arm must be up (home) before the table turns",
+    "reboot": "the Arduino restarted during the motion",
     "arm_busy": "the arm moves only while table and flip are stopped",
     "busy": "motor is busy",
     "type": "wrong command for this motor type",
     "args": "the Arduino rejected the arguments",
 }
+
+
+ARM_UNKNOWN = ("the align arm position is unknown (start, Arduino reset or kill): "
+               "move it home first (move align home) before the table turns")
 
 
 class CommandError(ValueError):
@@ -170,7 +177,7 @@ class FakeArduino:
                 and self.arm_attached)
 
     def _arm_up(self) -> bool:
-        return self.turns[ARM_INDEX] is None and (not self.arm_known or self.arm_angle == self.home_deg)
+        return self.turns[ARM_INDEX] is None and self.arm_known and self.arm_angle == self.home_deg
 
     def _begin(self, name: str, turn_id: int, motor: int, a: int, b: int, now: float) -> None:
         positional = motor == ARM_INDEX
@@ -237,6 +244,16 @@ class FakeArduino:
         if not self.latched:
             self.latched = True
             self.out.append("ESTOP 1")
+
+    def reboot(self) -> None:
+        """Simulate a board reset (brown-out, port reopen): motions vanish, the arm is unknown,
+        and the kill latch survives like the firmware's EEPROM latch."""
+        with self.lock:
+            self.turns = [None] * self.count
+            self.arm_attached, self.arm_known = False, False
+            self.heartbeat_on = False
+            self.latched = self.latched or self.kill_pressed
+            self.out.append(f"{BOOT} {self.count} ESTOP {int(self.latched)}")
 
     def press_kill(self, pressed: bool) -> None:
         with self.lock:
@@ -346,7 +363,7 @@ class SerialLink:
             self.send("PING")
             pause = time.monotonic() + 0.5
             while time.monotonic() < pause:
-                for line in self.poll():
+                for line in self.poll():  # a BOOT8 line from the reset is skipped here
                     if line.startswith(READY):
                         self.estop_at_start = line.split()[-1] == "1"
                         self.send("STOP")
@@ -395,6 +412,10 @@ class MotorBus:
         self.arm_angle: dict[str, int | None] = {n: None for n, m in self.motors.items() if m["type"] == "positional"}
         self.last_heartbeat = float("-inf")
 
+    def arm_unknown(self) -> list[str]:
+        """Positional motors whose angle is unknown (server start, Arduino reset, kill, lost DONE)."""
+        return [name for name, angle in self.arm_angle.items() if angle is None]
+
     def active(self, motor: str) -> dict | None:
         return next((t for t in self.turns.values() if t["motor"] == motor), None)
 
@@ -421,6 +442,8 @@ class MotorBus:
     def turn(self, motor: str, direction: int, *, degrees: float | None = None, ms: float | None = None,
              limit_factor: float = 1.0, source: str = "manual", stop: str = "time") -> dict:
         spec = self._check(motor, "continuous")
+        if spec["index"] == TABLE_INDEX and self.arm_unknown():
+            raise CommandError(ARM_UNKNOWN)
         if direction not in DIRECTIONS:
             raise CommandError("dir must be 1 or -1")
         if (degrees is None) == (ms is None):
@@ -431,7 +454,9 @@ class MotorBus:
             nominal = degrees / 360.0 * spec["ms_per_rev"][DIRECTIONS[direction]]
         else:
             nominal = float(ms)
-        if not limit_factor >= 1.0:
+            if not math.isfinite(nominal):
+                raise CommandError("ms must be a finite number")
+        if not limit_factor >= 1.0 or not math.isfinite(limit_factor):
             raise CommandError("limit_factor must be >= 1")
         limit = int(round(nominal * limit_factor))
         if not self.cfg["min_turn_ms"] <= limit <= self.cfg["max_turn_ms"]:
@@ -533,6 +558,8 @@ class MotorBus:
                     for name in self.arm_angle:
                         self.arm_angle[name] = None  # the arm went limp
                 events.append({"event": "estop", "on": self.estop})
+            elif kind == BOOT:
+                events.extend(self._rebooted(len(parts) == 4 and parts[3] == "1"))
             elif kind.startswith("READY"):
                 continue
             else:
@@ -543,7 +570,21 @@ class MotorBus:
                 self.link.send(f"STOP {turn['id']}")
                 events.append(self._fail(turn, "no_ack"))
             elif turn["acked"] and now - turn["sent"] > turn["deadline_ms"] / 1000 + 2:
+                # A lost DONE: make sure the motor really stops, and forget an arm angle we no longer know.
+                self.link.send(f"STOP {turn['id']}")
+                if turn["motor"] in self.arm_angle:
+                    self.arm_angle[turn["motor"]] = None
                 events.append(self._fail(turn, "no_done"))
+        return events
+
+    def _rebooted(self, estop: bool) -> list[dict]:
+        """The Arduino restarted: every motion in flight is gone and the arm position is unknown."""
+        events = [self._fail(turn, "arduino_reboot") for turn in list(self.turns.values())]
+        for name in self.arm_angle:
+            self.arm_angle[name] = None
+        self.estop = estop
+        events.append({"event": "reboot", "estop": estop,
+                       "detail": "Arduino restarted; move the arm home before turning the table"})
         return events
 
     def status(self) -> list[dict]:
@@ -606,7 +647,7 @@ class CommandServer:
                     self._send(client, self.handle(line, client))
         for event in self.bus.poll():
             self.broadcast(event)
-            if event.get("event") == "estop" and event["on"]:
+            if (event.get("event") == "estop" and event["on"]) or event.get("event") == "reboot":
                 self._set_auto(False)
 
     def handle(self, line: str, client: socket.socket | None = None) -> dict:
@@ -619,11 +660,24 @@ class CommandServer:
         reply = {"reply": True, "req": request.get("req")}
         try:
             reply.update(ok=True, **self._dispatch(request, client))
-        except (CommandError, KeyError, TypeError) as error:
-            reply.update(ok=False, error=str(error))
         except OSError as error:
             reply.update(ok=False, error=f"serial: {error}")
+        except (ValueError, KeyError, TypeError, OverflowError) as error:  # CommandError is a ValueError
+            reply.update(ok=False, error=str(error) or type(error).__name__)
         return reply
+
+    def _check_source(self, request: dict, client: socket.socket | None) -> str:
+        source = request.get("source", "manual")
+        if source not in ("manual", "auto"):
+            raise CommandError("source must be manual or auto")
+        if source == "manual" and self.auto:
+            raise CommandError("auto mode is on; turn it off for manual moves")
+        if source == "auto":
+            if not self.auto:
+                raise CommandError("auto mode is off")
+            if client is not None and client is not self.vision_client:
+                raise CommandError("only the camera process (vision client) sends auto moves")
+        return source
 
     def _dispatch(self, request: dict, client: socket.socket | None = None) -> dict:
         command = request.get("cmd")
@@ -632,11 +686,7 @@ class CommandServer:
                     "estop": self.bus.estop,
                     "vision": self.vision_motors, "vision_name": self.vision_name}
         if command == "turn":
-            source = request.get("source", "manual")
-            if source == "manual" and self.auto:
-                raise CommandError("auto mode is on; turn it off for manual moves")
-            if source == "auto" and not self.auto:
-                raise CommandError("auto mode is off")
+            source = self._check_source(request, client)
             stop = request.get("stop", "time")
             if stop not in ("time", "vision"):
                 raise CommandError("stop must be time or vision")
@@ -655,11 +705,7 @@ class CommandServer:
             self.broadcast({"event": "turn", **started, "source": source})
             return {"turn": started}
         if command == "move":
-            source = request.get("source", "manual")
-            if source == "manual" and self.auto:
-                raise CommandError("auto mode is on; turn it off for manual moves")
-            if source == "auto" and not self.auto:
-                raise CommandError("auto mode is off")
+            source = self._check_source(request, client)
             started = self.bus.move(request["motor"], request.get("pos", request.get("angle")),
                                     step_ms=request.get("step_ms"), source=source)
             self.broadcast({"event": "turn", **started, "source": source})
@@ -684,6 +730,8 @@ class CommandServer:
                 busy = [row["name"] for row in self.bus.status() if row["busy"]]
                 if busy:
                     raise CommandError(f"wait until motors stop: {', '.join(busy)}")
+                if self.bus.arm_unknown():
+                    raise CommandError(ARM_UNKNOWN)
             self._set_auto(bool(request["on"]))
             return {"auto": self.auto}
         if command == "vision":  # sent by live_preview.py --motors on connect

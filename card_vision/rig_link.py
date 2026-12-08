@@ -14,6 +14,8 @@ stderr: "@S {json}" status about once a second, "@M <json>" motor_server replies
         "@E {json}" auto-mode events; anything else is a diagnostic line.
 stdin:  "#video stdout"  use stdout for video        "#vision on|off"
         "#ping <t>"      answered with @S {"pong": t}  "#motors retry"
+                         (once pings start, CONSOLE_TIMEOUT_S without one stops every motor)
+        "#vision off" also stops camera-stopped turns: nobody watches the table any more
         anything else    a motorctl.py command (text such as "turn table 90 +", or JSON)
 """
 import argparse
@@ -40,6 +42,7 @@ from cardvision.vision.pipeline import VisionPipeline
 from live_preview import POSE_HINTS, PreviewWriter
 
 HERE = Path(__file__).resolve().parent
+CONSOLE_TIMEOUT_S = 8.0  # no #ping for this long (console pings every 2 s): stop the motors
 OUT_LOCK = threading.Lock()
 
 
@@ -203,7 +206,8 @@ def open_video_channel(channel: Channel, stdin_says_stdout: threading.Event, wai
             presented = connection.recv(64).decode("ascii", "replace").strip()
         except OSError:
             presented = ""
-        if peer != client_ip.removeprefix("::ffff:") and client_ip not in ("127.0.0.1", "::1") or presented != token:
+        wrong_peer = peer != client_ip.removeprefix("::ffff:") and client_ip not in ("127.0.0.1", "::1")
+        if wrong_peer or presented != token:
             connection.close()  # someone else on the network, or a stale console
             continue
         connection.settimeout(None)
@@ -350,6 +354,9 @@ def run(args) -> int:
     stdin_says_stdout = threading.Event()
     bridge = MotorBridge(args.serial, args.fake) if args.motors else None
     stats = {"captured": 0, "processed": 0, "vision_ms": 0.0, "encoded_dropped": 0}
+    # Operator deadman: the console pings every 2 s. Once pings have started, silence for
+    # CONSOLE_TIMEOUT_S (network drop, frozen PC) stops every motor and switches auto off.
+    console = {"last_ping": None, "lost": False}
 
     def read_stdin() -> None:
         for raw in sys.stdin:
@@ -359,6 +366,7 @@ def run(args) -> int:
             if line == "#video stdout":
                 stdin_says_stdout.set()
             elif line.startswith("#ping"):
+                console["last_ping"], console["lost"] = time.monotonic(), False
                 report("@S", {"pong": line[5:].strip()})  # right away: the console measures the round trip
             elif line in ("#vision on", "#vision off"):
                 (vision_on.set if line.endswith("on") else vision_on.clear)()
@@ -463,6 +471,27 @@ def run(args) -> int:
         while not stop.is_set() and not channel.broken.is_set():
             item = frames.take(0.25)
             now = time.monotonic()
+            last_ping = console["last_ping"]
+            if bridge is not None and last_ping is not None and not console["lost"] and                     now - last_ping > CONSOLE_TIMEOUT_S:
+                console["lost"] = True
+                bridge.send('{"cmd": "stop"}')  # stops every motion and switches auto off
+                report("@S", {"console_lost": True, "detail": "no #ping from the console: motors stopped"})
+            if controller is not None:
+                # Motor events and timeouts every pass, not only on processed frames.
+                for event in motors.events(time.monotonic()):
+                    kind = event.get("event")
+                    if kind == "auto":
+                        controller.set_enabled(bool(event.get("on")), time.monotonic())
+                    elif kind in ("connected", "lost"):
+                        report("@E", {"kind": f"motor_server_{kind}"})
+                    else:
+                        controller.handle_event(event, time.monotonic())
+                        manual.handle_event(event, time.monotonic())
+                if not vision_on.is_set():
+                    # Nobody is watching the table: camera-stopped turns must not run on to their time limit.
+                    controller.abort_camera_move("vision_paused", now)
+                    manual.abort_all("vision_paused", now)
+                controller.check_deadline(time.monotonic())
             if item is not None and vision_on.is_set():
                 prepared, raw_shape, index, stamp, taken = item
                 _, observation = pipeline.process(prepared, index, stamp, prepared_from=raw_shape)
@@ -470,15 +499,6 @@ def run(args) -> int:
                 stats["processed"] += 1
                 stats["vision_ms"] = observation.processing_ms
                 if controller is not None:
-                    for event in motors.events(time.monotonic()):
-                        kind = event.get("event")
-                        if kind == "auto":
-                            controller.set_enabled(bool(event.get("on")), time.monotonic())
-                        elif kind in ("connected", "lost"):
-                            report("@E", {"kind": f"motor_server_{kind}"})
-                        else:
-                            controller.handle_event(event, time.monotonic())
-                            manual.handle_event(event, time.monotonic())
                     controller.observe(observation.stable_card_pose.value, observation.card_detected,
                                        observation.card_axis_angle_deg, taken)
                     manual.observe(observation.card_detected, observation.card_axis_angle_deg, taken)

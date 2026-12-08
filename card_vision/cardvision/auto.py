@@ -36,7 +36,8 @@ DEFAULTS = {"limit_factor": 1.4, "stop_lead_deg": 4.0, "max_frame_step_deg": 45.
 
 
 class Motors(Protocol):
-    def turn(self, motor: str, direction: int, degrees: float, limit_factor: float) -> dict: ...
+    def turn(self, motor: str, direction: int, degrees: float, limit_factor: float,
+             stop: str = "time") -> dict: ...
     def move(self, motor: str, position: str | int) -> dict: ...
     def stop(self, turn_id: int) -> None: ...
 
@@ -239,6 +240,17 @@ class AutoController:
         extra = f" remembered={self.remembered}" if self.remembered else ""
         return f"{self.state} {self.phase} {self.reason}{extra}"
 
+    def abort_camera_move(self, reason: str, now: float) -> None:
+        """Stop a camera-stopped move that can no longer be watched (vision paused)."""
+        if self.move is not None and self.move["kind"] == "vision":
+            self._fail(reason, now)
+
+    def check_deadline(self, now: float) -> None:
+        """The no-DONE timeout, also when no frames are being processed."""
+        if self.enabled and self.state == "MOVING" and self.move is not None and now - self.move["sent"] > (
+                self.move["limit_ms"] / 1000 + 2 * self.cfg["arm_seconds"] + self.cfg["done_margin_seconds"]):
+            self._fail("no_done", now)
+
     # ----- inputs ----------------------------------------------------------------
     def observe(self, stable_pose: str | None, card_detected: bool, axis_angle_deg: float | None,
                 now: float | None = None) -> None:
@@ -258,9 +270,7 @@ class AutoController:
         if self.state == "MOVING":
             if self.move["kind"] == "vision":
                 self._track(card_detected, axis_angle_deg, now)
-            if self.move is not None and now - self.move["sent"] > (
-                    self.move["limit_ms"] / 1000 + 2 * self.cfg["arm_seconds"] + self.cfg["done_margin_seconds"]):
-                self._fail("no_done", now)
+            self.check_deadline(now)
             return
         if self.state == "SETTLING":
             if now >= self.settle_until and self.queue:
@@ -316,6 +326,11 @@ class AutoController:
         """Check the settled card axis before and after every bounded table move."""
         if self.last_angle is None or not math.isfinite(self.last_angle):
             self.axis_samples.clear()
+            self.reason = "waiting_for_card_outline"
+            return
+        if self.absent_frames:
+            # last_angle is only held across a missed detection; a held value repeated
+            # would look perfectly stable, so it never counts as a new sample.
             self.reason = "waiting_for_card_outline"
             return
         error = wrap_axis_delta(self.gripper_axis - self.last_angle)
@@ -430,7 +445,8 @@ class AutoController:
             return
         factor = self.cfg["limit_factor"] if kind == "vision" else 1.0
         try:
-            reply = self.motors.turn(motor, direction, degrees, factor)
+            # stop="vision" lets motor_server stop the turn itself if this camera process goes away
+            reply = self.motors.turn(motor, direction, degrees, factor, stop="vision" if kind == "vision" else "time")
         except Exception as error:  # refused by the server or connection lost
             self._fail(f"turn_refused: {error}", now)
             return
@@ -523,6 +539,17 @@ class ManualVisionTurns:
                 self.turns.pop(turn_id)
                 self._report(turn_id, turn, turn["tracker"].stop_reason or "time_limit")
 
+    def abort_all(self, reason: str, now: float) -> None:
+        """Stop every followed turn now (vision paused) and report it as ended by `reason`."""
+        for turn_id, turn in list(self.turns.items()):
+            if turn["done_at"] is None and turn["tracker"].stop_reason is None:
+                try:
+                    self.motors.stop(turn_id)
+                except Exception as error:
+                    self.log({"kind": "stop_failed", "id": turn_id, "error": str(error), "t": now})
+            self.turns.pop(turn_id)
+            self._report(turn_id, turn, reason)
+
     def _report(self, turn_id: int, turn: dict, reason: str) -> None:
         result = {"id": turn_id, "motor": turn["motor"], "target_deg": turn["deg"],
                   "rotated_deg": round(turn["tracker"].rotated, 1), "stop_reason": reason, "source": "manual"}
@@ -598,9 +625,9 @@ class ServerMotors:
         except (OSError, ValueError):
             pass
 
-    def turn(self, motor: str, direction: int, degrees: float, limit_factor: float) -> dict:
+    def turn(self, motor: str, direction: int, degrees: float, limit_factor: float, stop: str = "time") -> dict:
         return self._request({"cmd": "turn", "motor": motor, "dir": direction, "deg": degrees,
-                              "limit_factor": limit_factor, "source": "auto"})
+                              "limit_factor": limit_factor, "source": "auto", "stop": stop})
 
     def move(self, motor: str, position: str | int) -> dict:
         key = "angle" if isinstance(position, int) else "pos"

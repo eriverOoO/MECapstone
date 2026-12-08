@@ -540,6 +540,10 @@ class Panel:
         elif event == "estop":
             self.set_estop(bool(message["on"]))
             self.write_log("비상정지 걸림: 모든 모터 정지" if self.estop else "킬 해제됨")
+        elif event == "reboot":
+            self.set_estop(bool(message.get("estop")))
+            self.status.set("아두이노가 재시작됐습니다. 회전판을 돌리기 전에 팔을 home으로 보내세요.")
+            self.write_log("아두이노 재시작: 진행 중이던 동작 취소, 팔 위치 모름")
         elif event == "reset_refused":
             self.status.set("킬스위치가 눌려 있습니다. 스위치를 먼저 풀고 '킬 해제'를 누르세요.")
             self.write_log("킬 해제 거절: 스위치가 아직 눌려 있음")
