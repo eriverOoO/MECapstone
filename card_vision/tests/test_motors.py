@@ -1,0 +1,372 @@
+"""Motor service: fake Arduino, bus, TCP server and client. Standard library only."""
+import json
+from collections import deque
+import threading
+import time
+import unittest
+from unittest.mock import Mock
+
+from cardvision.motors import (CommandError, CommandServer, FakeArduino, MotorBus, MotorClient,
+                               load_motor_config, parse_text_command)
+
+CFG = load_motor_config()  # the real motors.json: also checks that it is valid
+
+
+class Clock:
+    def __init__(self):
+        self.t = 100.0
+
+    def __call__(self):
+        return self.t
+
+
+class ClientTests(unittest.TestCase):
+    def test_request_keeps_events_after_the_reply_in_the_same_packet(self):
+        client = MotorClient.__new__(MotorClient)
+        client.sock = Mock()
+        client.timeout = 1.
+        client.req = 0
+        client.pending_events = deque()
+        reply = {"reply": True, "req": 1, "ok": True}
+        event = {"event": "failed", "id": 2, "reason": "arduino_not_held"}
+        client._read = Mock(side_effect=[[reply, event], []])
+        self.assertEqual(client.request({"cmd": "status"}), reply)
+        self.assertEqual(client.events(), [event])
+
+
+class SilentLink:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, line):
+        self.sent.append(line)
+
+    def poll(self):
+        return []
+
+    def describe(self):
+        return "silent"
+
+
+class FakeArduinoTests(unittest.TestCase):
+    """The fake must behave like CardMotors.ino v8: timing, interlocks and the kill switch."""
+
+    def setUp(self):
+        self.clock = Clock()
+        self.arduino = FakeArduino(3, self.clock)
+
+    def test_timeout_reports_done_after_arm_ramp_and_settle(self):
+        self.arduino.send("TURN 5 0 1 1000")
+        self.assertEqual(self.arduino.poll(), ["ACK 5"])
+        self.clock.t += 0.35 + 1.0 + 0.25 + 0.34
+        self.assertEqual(self.arduino.poll(), [])
+        self.clock.t += 0.02
+        self.assertEqual(self.arduino.poll(), ["DONE 5 0 TIMEOUT 1000"])
+
+    def test_stop_busy_and_unknown_stop(self):
+        self.arduino.send("TURN 1 0 1 5000")
+        self.arduino.send("TURN 2 0 1 5000")
+        self.assertEqual(self.arduino.poll(), ["ACK 1", "NAK 2 BUSY"])
+        self.clock.t += 0.35 + 2.0
+        self.arduino.send("STOP 1")
+        self.arduino.send("STOP 9")
+        self.clock.t += 0.7
+        self.assertEqual(self.arduino.poll(), ["NAK 9 NOT_RUNNING", "DONE 1 0 STOPPED 2000"])
+
+    def test_flip_needs_hold_and_table_needs_the_arm_up(self):
+        a = self.arduino
+        a.send("TURN 1 1 1 3000")
+        self.assertEqual(a.poll(), ["NAK 1 NOT_HELD"])
+        a.send("MOVE 2 2 0 15")       # first move homes to 180 (0.7 s), then 180 steps of 15 ms
+        self.assertEqual(a.poll(), ["ACK 2"])
+        self.clock.t += 0.7 + 180 * 0.015 + 0.5 - 0.01
+        self.assertEqual(a.poll(), [])
+        self.clock.t += 0.02
+        self.assertEqual(a.poll(), ["DONE 2 2 REACHED 3900 0"])
+        a.send("TURN 3 0 1 1000")
+        a.send("TURN 4 1 1 3000")
+        self.assertEqual(a.poll(), ["NAK 3 NOT_RELEASED", "ACK 4"])
+        a.send("MOVE 5 2 180 15")
+        self.assertEqual(a.poll(), ["NAK 5 ARM_BUSY"])  # never under a turning plate
+        a.send("TURN 6 2 1 1000")
+        self.assertEqual(a.poll(), ["NAK 6 TYPE"])  # the arm takes MOVE, not TURN
+
+    def test_arm_stop_holds_where_it_is(self):
+        a = self.arduino
+        a.send("MOVE 1 2 0 10")
+        self.clock.t += 0.7 + 0.5  # 50 steps
+        a.send("STOP 1")
+        self.clock.t += 0.6
+        self.assertEqual(a.poll(), ["ACK 1", "DONE 1 2 STOPPED 1700 130"])  # includes the 0.5 s settle
+
+    def test_kill_switch_latches_until_released_and_reset(self):
+        a = self.arduino
+        a.send("TURN 1 0 1 5000")
+        self.clock.t += 1.35
+        a.press_kill(True)
+        self.assertEqual(a.poll(), ["ACK 1", "DONE 1 0 ESTOP 1000", "ESTOP 1"])
+        a.send("TURN 2 0 1 1000")
+        a.send("RESET")
+        a.send("PING")
+        self.assertEqual(a.poll(), ["NAK 2 ESTOP", "NAK 0 ESTOP_ACTIVE", "READY8 3 ESTOP 1"])
+        a.press_kill(False)
+        a.send("RESET")  # too soon: the switch must read closed for 100 ms
+        self.clock.t += 0.2
+        a.send("RESET")
+        a.send("TURN 3 0 1 1000")
+        self.assertEqual(a.poll(), ["NAK 0 ESTOP_ACTIVE", "ESTOP 0", "ACK 3"])
+
+    def test_software_estop(self):
+        a = self.arduino
+        a.send("ESTOP")
+        a.send("TURN 1 0 1 1000")
+        self.clock.t += 0.2
+        a.send("RESET")
+        self.assertEqual(a.poll(), ["ESTOP 1", "NAK 1 ESTOP", "ESTOP 0"])
+
+    def test_bad_arguments(self):
+        for line in ("TURN 1 7 1 1000", "TURN 1 0 2 1000", "TURN 1 0 1 10", "TURN x 0 1 100", "MOVE 1 2 200 15"):
+            self.arduino.send(line)
+        self.arduino.send("SPIN")
+        self.assertEqual(self.arduino.poll(), ["NAK 1 ARGS", "NAK 1 ARGS", "NAK 1 ARGS", "NAK 0 ARGS",
+                                               "NAK 1 ARGS", "ERR_UNKNOWN"])
+
+
+class BusTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.bus = MotorBus(FakeArduino(3, self.clock), CFG, self.clock)
+
+    def run_for(self, seconds: float, step: float = 0.1) -> list[dict]:
+        """Poll like motor_server's loop does (the poll also sends the heartbeat)."""
+        events = []
+        for _ in range(int(round(seconds / step))):
+            self.clock.t += step
+            events += self.bus.poll()
+        return events
+
+    def test_degrees_use_ms_per_rev(self):
+        started = self.bus.turn("table", 1, degrees=90)
+        self.assertEqual((started["nominal_ms"], started["limit_ms"]), (6000, 6000))  # 24000 ms per rev
+        started = self.bus.turn("flip", -1, degrees=180, limit_factor=1.5)
+        self.assertEqual(started["limit_ms"], 7800)  # reverse 10400 ms per rev
+        events = self.bus.poll()
+        self.assertEqual([e["event"] for e in events], ["ack", "failed"])
+        self.assertEqual(events[1]["reason"], "arduino_not_held")  # the arm does not hold a card
+        with self.assertRaises(CommandError):
+            self.bus.turn("table", 1, degrees=90)  # busy
+
+    def test_refuses_bad_requests(self):
+        for kwargs in ({"degrees": 90, "ms": 100}, {}, {"degrees": 0}, {"ms": 70000}, {"ms": 10}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(CommandError):
+                self.bus.turn("table", 1, **kwargs)
+        with self.assertRaises(CommandError):
+            self.bus.turn("nope", 1, degrees=90)
+        with self.assertRaises(CommandError):
+            self.bus.stop(42)
+
+    def test_done_event_and_status(self):
+        turn = self.bus.turn("table", 1, ms=500)
+        self.bus.poll()
+        self.assertTrue(self.bus.status()[0]["busy"])
+        done = self.run_for(2.0)
+        self.assertEqual(done[0]["event"], "done")
+        self.assertEqual((done[0]["id"], done[0]["outcome"], done[0]["run_ms"]), (turn["id"], "TIMEOUT", 500))
+        self.assertFalse(self.bus.status()[0]["busy"])
+
+    def test_arm_positions_and_types(self):
+        with self.assertRaises(CommandError):
+            self.bus.turn("align", 1, ms=500)
+        with self.assertRaises(CommandError):
+            self.bus.move("table", "hold")
+        with self.assertRaises(CommandError):
+            self.bus.move("align", "middle")
+        move = self.bus.move("align", "hold")
+        self.assertEqual((move["angle"], move["nominal_ms"]), (0, 700 + 180 * 15 + 500))
+        self.bus.poll()
+        done = self.run_for(4.0)[0]
+        self.assertEqual((done["outcome"], done["angle"]), ("REACHED", 0))
+        self.assertEqual(self.bus.status()[2]["angle"], 0)
+        flip = self.bus.turn("flip", 1, degrees=180)
+        self.assertEqual(flip["nominal_ms"], 3400)
+        self.assertEqual(self.bus.poll()[0]["event"], "ack")  # held: the flip is allowed
+
+    def test_silent_host_stops_motions(self):
+        turn = self.bus.turn("table", 1, ms=5000)
+        self.run_for(1.0)  # heartbeats flow: still running
+        self.assertTrue(self.bus.status()[0]["busy"])
+        self.clock.t += 1.5  # motor_server hung: no HB for 1.5 s
+        done = [e for e in self.bus.poll() + self.run_for(1.0) if e["event"] == "done"][0]  # after the ramp down
+        self.assertEqual((done["id"], done["outcome"]), (turn["id"], "HOST_LOST"))
+        self.assertLess(done["run_ms"], 5000)
+        self.bus.turn("table", 1, ms=500)  # not latched: the next command works
+        self.assertEqual(self.bus.poll()[0]["event"], "ack")
+
+    def test_arm_stops_where_it_is_when_the_host_goes_silent(self):
+        self.bus.move("align", "hold")
+        self.run_for(1.0)  # homing (0.7 s) then a few steps
+        self.clock.t += 3.0
+        done = self.bus.poll()[0]
+        self.assertEqual(done["outcome"], "HOST_LOST")
+        self.assertTrue(0 < done["angle"] < 180)
+
+    def test_no_watchdog_without_heartbeat(self):
+        arduino = FakeArduino(3, self.clock)  # e.g. Serial Monitor tests: nobody sends HB
+        arduino.send("TURN 1 0 1 3000")
+        self.clock.t += 5.0
+        self.assertEqual(arduino.poll(), ["ACK 1", "DONE 1 0 TIMEOUT 3000"])
+
+    def test_kill_switch_events_and_refusals(self):
+        self.bus.turn("table", 1, ms=5000)
+        self.bus.poll()
+        self.bus.link.press_kill(True)
+        events = self.bus.poll()
+        self.assertEqual([(e["event"], e.get("outcome", e.get("on"))) for e in events],
+                         [("done", "ESTOP"), ("estop", True)])
+        with self.assertRaises(CommandError):
+            self.bus.turn("table", 1, ms=500)
+        self.bus.reset()
+        self.assertEqual(self.bus.poll()[0]["event"], "reset_refused")
+        self.bus.link.press_kill(False)
+        self.clock.t += 0.2
+        self.bus.reset()
+        self.assertEqual(self.bus.poll(), [{"event": "estop", "on": False}])
+        self.bus.turn("table", 1, ms=500)
+
+    def test_no_ack_fails_and_frees_the_motor(self):
+        link = SilentLink()
+        bus = MotorBus(link, CFG, self.clock)
+        bus.turn("table", 1, ms=1000)
+        self.clock.t += 1.5
+        events = bus.poll()
+        self.assertEqual((events[0]["event"], events[0]["reason"]), ("failed", "no_ack"))
+        self.assertEqual(link.sent[-1], "STOP 1")
+        bus.turn("table", 1, ms=1000)  # not busy any more
+
+
+class TextCommandTests(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(parse_text_command("turn table 180 +"),
+                         {"cmd": "turn", "motor": "table", "deg": 180.0, "dir": 1})
+        self.assertEqual(parse_text_command("run flip 5000 -"),
+                         {"cmd": "turn", "motor": "flip", "ms": 5000.0, "dir": -1})
+        self.assertEqual(parse_text_command("stop 3"), {"cmd": "stop", "id": 3})
+        self.assertEqual(parse_text_command("auto on"), {"cmd": "auto", "on": True})
+        for bad in ("", "turn table x +", "turn table 90", "spin"):
+            with self.subTest(bad=bad), self.assertRaises(CommandError):
+                parse_text_command(bad)
+
+
+class ServerTests(unittest.TestCase):
+    """Real TCP on an ephemeral localhost port with a real-time fake Arduino."""
+
+    def setUp(self):
+        self.server = CommandServer(MotorBus(FakeArduino(3), CFG), "127.0.0.1", 0)
+        self.running = True
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+        self.client = MotorClient(f"127.0.0.1:{self.server.port}")
+        self.seen = []
+
+    def serve(self):
+        while self.running and not self.server.shutdown_requested:
+            self.server.poll(0.005)
+
+    def tearDown(self):
+        self.client.close()
+        self.running = False
+        self.thread.join(2)
+        self.server.close()
+
+    def wait_for(self, kind, turn_id, seconds=3.0):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            self.seen.extend(self.client.events(0.05))
+            for event in self.seen:
+                if event.get("event") == kind and event.get("id") == turn_id:
+                    return event
+        self.fail(f"no {kind} for {turn_id}")
+
+    def test_turn_status_busy_and_interlock(self):
+        status = self.client.request({"cmd": "status"})
+        self.assertEqual([m["name"] for m in status["motors"]], ["table", "flip", "align"])
+        a = self.client.request({"cmd": "turn", "motor": "table", "ms": 100, "dir": 1})["turn"]
+        b = self.client.request({"cmd": "turn", "motor": "flip", "ms": 100, "dir": -1})["turn"]
+        busy = self.client.request({"cmd": "turn", "motor": "table", "ms": 100, "dir": 1})
+        self.assertFalse(busy["ok"])
+        self.assertEqual(self.wait_for("done", a["id"])["outcome"], "TIMEOUT")
+        self.assertEqual(self.wait_for("failed", b["id"])["reason"], "arduino_not_held")
+        self.assertFalse(status["estop"])
+
+    def test_auto_mode_locks_manual_moves_and_stop_all_ends_it(self):
+        self.assertTrue(self.client.request({"cmd": "auto", "on": True})["auto"])
+        manual = self.client.request({"cmd": "turn", "motor": "table", "deg": 90, "dir": 1})
+        self.assertIn("auto mode is on", manual["error"])
+        auto = self.client.request({"cmd": "turn", "motor": "table", "deg": 90, "dir": 1, "source": "auto"})
+        self.assertTrue(auto["ok"])
+        self.assertTrue(self.client.request({"cmd": "stop"})["ok"])
+        self.assertEqual(self.wait_for("done", auto["turn"]["id"])["outcome"], "STOPPED")
+        self.assertFalse(self.client.request({"cmd": "status"})["auto"])
+
+    def test_bad_json_and_unknown_command(self):
+        self.client.sock.sendall(b"not json\n")
+        deadline = time.monotonic() + 2
+        replies = []
+        while not replies and time.monotonic() < deadline:
+            replies = [m for m in self.client._read(0.1) if m.get("reply")]
+        self.assertFalse(replies[0]["ok"])
+        self.assertFalse(self.client.request({"cmd": "dance"})["ok"])
+
+    def test_shutdown(self):
+        self.assertTrue(self.client.request({"cmd": "shutdown"})["ok"])
+        self.thread.join(2)
+        self.assertFalse(self.thread.is_alive())
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class CalibrationTests(unittest.TestCase):
+    def make_server(self, config_path=None):
+        cfg = load_motor_config(config_path) if config_path else load_motor_config()
+        server = CommandServer(MotorBus(FakeArduino(3), cfg), "127.0.0.1", 0, config_path=config_path)
+        self.addCleanup(server.close)
+        return server
+
+    def test_in_memory_when_no_config_path(self):
+        server = self.make_server()
+        reply = server.handle(json.dumps({"cmd": "calibrate", "motor": "flip", "dir": -1, "ms_per_rev": 9500}))
+        self.assertTrue(reply["ok"])
+        self.assertFalse(reply["saved"])
+        self.assertEqual(server.bus.motors["flip"]["ms_per_rev"]["reverse"], 9500)
+        turn = server.bus.turn("flip", -1, degrees=180)
+        self.assertEqual(turn["nominal_ms"], 4750)
+
+    def test_saved_to_motors_json(self):
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from cardvision.motors import DEFAULT_CONFIG
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, True)
+        path = folder / "motors.json"
+        shutil.copy(DEFAULT_CONFIG, path)
+        server = self.make_server(path)
+        self.assertTrue(server.handle(json.dumps({"cmd": "calibrate", "motor": "table", "dir": 1,
+                                                  "ms_per_rev": 12345.4}))["saved"])
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["motors"]["table"]["ms_per_rev"], {"forward": 12345, "reverse": 24000})
+        self.assertEqual(saved["motors"]["align"]["type"], "positional")
+        self.assertIn("_note", saved)  # other content kept
+
+    def test_rejects_bad_values_and_parses_text(self):
+        server = self.make_server()
+        for bad in ({"motor": "flip", "dir": 1, "ms_per_rev": 10}, {"motor": "x", "dir": 1, "ms_per_rev": 9000},
+                    {"motor": "align", "dir": 1, "ms_per_rev": 9000},
+                    {"motor": "flip", "dir": 0, "ms_per_rev": 9000}):
+            with self.subTest(bad=bad):
+                self.assertFalse(server.handle(json.dumps({"cmd": "calibrate", **bad}))["ok"])
+        self.assertEqual(parse_text_command("calibrate flip - 9500"),
+                         {"cmd": "calibrate", "motor": "flip", "dir": -1, "ms_per_rev": 9500.0})
+        self.assertEqual(parse_text_command("shutdown"), {"cmd": "shutdown"})

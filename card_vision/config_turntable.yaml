@@ -5,6 +5,7 @@ input:
   max_dimension: 960
   rotation: 0                  # clockwise: 0, 90, 180, 270
   mirror: false
+  stage_homography: null       # tilted camera -> top-down view; set by tools/calibrate_stage.py
   stride: 1
 card:
   fixed_roi: null               # optional stage SEARCH window [x, y, width, height]
@@ -24,6 +25,7 @@ card:
     neutral_chroma_max: 18.0      # auto-estimation only on a neutral-looking ROI rim
     min_rectangularity: 0.80
 chip:
+  learned_model: models/rig_chip.npz # trained contact detector; null uses only the image rules
   hsv_lower: [6, 13, 40]
   hsv_upper: [42, 255, 255]
   min_area_fraction: 0.008
@@ -34,6 +36,7 @@ chip:
   position_filter: true
   expected_region: [0.12, 0.32, 0.32, 0.58] # x1,y1,x2,y2 in the normalized card
   position_margin: [0.02, 0.04]             # extra x/y tolerance; 180deg counterpart is automatic
+  confirmation_region: [0.14, 0.36, 0.34, 0.62] # this rig; outer candidates remain uncertain
   edge_candidates: true                   # recover contact borders on same-color backgrounds
   large_wide_filter: true                  # reject only when BOTH loose limits are exceeded
   large_wide_area_min: 0.028               # >=2.8% of normalized card image
@@ -59,6 +62,34 @@ control:
   max_recheck_frames: 120
   action_timeout_seconds: 15
   observation_timeout_seconds: 20
+auto:                          # live_preview.py --motors: vision auto mode (motor_server.py must run)
+  gripper_axis_deg: null        # measured from the preview's horizontal crosshair, clockwise; null leaves it unset
+  table_positive_image_sign: null # set to +1 or -1 with gripper_axis_deg before starting motor control
+  table_motor: table           # names from motors.json
+  flip_motor: flip
+  arm_motor: align             # positional servo: holds the card during a flip (firmware interlock)
+  hold_position: hold          # motors.json align.positions
+  release_position: home
+  target_pose: FRONT_DOWN      # ASSUMED: chip toward image bottom is "correct". Confirm on the rig.
+  table_moves:                 # pose -> table turn; dir 1 = motors.json "forward"
+    FRONT_RIGHT: {deg: 90, dir: 1}
+    FRONT_LEFT: {deg: 90, dir: -1}
+    FRONT_UP: {deg: 180, dir: 1}
+  flip: {deg: 180, dir: 1, return_dir: -1}   # back card: hold, flip to see the chip, flip back, release
+  flip_mirror: up_down         # ASSUMED: image direction the flip mirrors (up_down or left_right)
+  pre_steps:                   # step 2 align, once per card: arm down and up (old ALIGN_CARD)
+    - {motor: align, pos: hold}
+    - {motor: align, pos: home}
+  limit_factor: 1.4            # vision table turns: hard time limit = nominal x factor
+  stop_lead_deg: 4.0           # STOP this early for camera/vision latency and the 250 ms ramp-down
+  max_frame_step_deg: 45       # ignore per-frame angle jumps larger than this (misdetection)
+  max_tracking_gap_seconds: 0.6  # longer without a card angle -> stop at the nominal time
+  arm_seconds: 0.35            # firmware NEUTRAL_MS before a motor starts
+  settle_seconds: 0.6          # frames read before DONE + this are not used for decisions
+  pose_timeout_seconds: 10     # no stable pose this long after a move -> ERROR
+  max_moves: 12                # per card (back card: 2 align + hold, flip, flip back, release, turn)
+  card_gone_frames: 10         # frames without a card that count as "card removed"
+  card_present_frames: 5       # frames with a card before pre_steps start
 output:
   directory: outputs
   save_failures: false         # opt-in: may contain card details

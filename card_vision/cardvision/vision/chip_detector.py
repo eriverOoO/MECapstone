@@ -16,6 +16,11 @@ class ChipCandidate:
 class ChipDetector:
     def __init__(self, cfg: dict):
         self.cfg = cfg
+        self.learned = None
+        if cfg.get("learned_model"):
+            from .learned_chip import LearnedChip
+
+            self.learned = LearnedChip(cfg["learned_model"])
 
     def detect(self, card: np.ndarray) -> tuple[list[ChipCandidate], dict]:
         hsv = cv2.cvtColor(card, cv2.COLOR_BGR2HSV)
@@ -87,6 +92,13 @@ class ChipDetector:
                     candidates.remove(duplicate)
                     candidates.append(candidate)
         candidates.sort(key=lambda c:c.score, reverse=True)
+        minimum = self.cfg["min_score"]
+        ambiguous = len(candidates) > 1 and candidates[0].score - candidates[1].score < self.cfg["ambiguity_margin"]
+        if self.learned is not None and (not candidates or candidates[0].score < minimum or ambiguous):
+            matches = self.learned.detect(gray, accept_box=lambda box: position_allowed(box, card.shape, self.cfg))
+            debug["learned_chip_proposals"] = matches
+            if matches and (len(matches) == 1 or matches[0][1] - matches[1][1] >= .25):
+                candidates = [ChipCandidate(matches[0][0], max(minimum, .75), "learned_hog")]
         for x1,y1,x2,y2 in expected_regions(self.cfg):
             cv2.rectangle(preview,(round(x1*w),round(y1*h)),(round(x2*w),round(y2*h)),(220,100,220),1)
         for item in rejected:

@@ -7,9 +7,10 @@ DEFAULTS={"enabled":True,"reference_image":None,"luminance_delta":18.,
 
 
 class StageBackground:
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, *, compensate_exposure: bool = False):
         self.cfg={**DEFAULTS,**cfg}
         self.reference_lab: np.ndarray | None=None
+        self.compensate_exposure = compensate_exposure
 
     @staticmethod
     def lab(frame: np.ndarray) -> np.ndarray:
@@ -40,8 +41,16 @@ class StageBackground:
             if np.linalg.norm(reference[1:]-128)>self.cfg["neutral_chroma_max"]:
                 return None,"background_not_neutral"
             method="background_neutral"
-        difference=np.abs(crop-reference)
-        brightness=difference[:,:,0]
+        difference = crop - reference
+        light = difference[:, :, 0]
+        if self.reference_lab is not None and self.compensate_exposure:
+            # A global auto-exposure change affects a majority of the fixed view.
+            # Use a robust estimate so a localized card or reflection cannot set it.
+            samples = light[::4, ::4]
+            offset = float(np.median(samples))
+            if abs(offset) <= 45 and np.mean(np.abs(samples - offset) <= 8) >= .60:
+                light = light - offset
+        brightness = np.abs(light)
         chroma=np.linalg.norm(difference[:,:,1:],axis=2)
         mask=np.where((brightness>=self.cfg["luminance_delta"]) | (chroma>=self.cfg["chroma_delta"]),255,0).astype(np.uint8)
         mask=cv2.morphologyEx(mask,cv2.MORPH_OPEN,np.ones((3,3),np.uint8))

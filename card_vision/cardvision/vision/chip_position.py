@@ -24,3 +24,8 @@ def position_allowed(box: tuple[int,int,int,int], shape: tuple, cfg: dict) -> bo
     x,y,w,h = box
     cx,cy = (x+w/2)/shape[1],(y+h/2)/shape[0]
     return any(x1-1e-9 <= cx <= x2+1e-9 and y1-1e-9 <= cy <= y2+1e-9 for x1,y1,x2,y2 in regions)
+
+
+def position_confirmed(box: tuple[int, int, int, int], shape: tuple, cfg: dict) -> bool:
+    region = cfg.get("confirmation_region")
+    return region is None or position_allowed(box, shape, {"expected_region": region, "position_margin": (0., 0.)})

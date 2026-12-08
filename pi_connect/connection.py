@@ -17,7 +17,8 @@ from time import sleep
 
 DIRECTORY = Path(__file__).resolve().parent
 APP_DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "MECapstone" / "PiConnect"
-PREVIEWS = {"vision": "영상 + 카드 판별", "camera": "영상만 · 비교 측정", "raw": "기본 카메라 스트림"}
+PREVIEWS = {"vision": "영상 + 카드 판별", "auto": "영상 + 판별 + 모터 자동 모드",
+            "camera": "영상만 · 비교 측정", "raw": "기본 카메라 스트림"}
 DEFAULT_PROJECT_DIR = "MECapstone/card_vision"
 PROFILES = {
     "wifi": {"host": "raspberrypi.local", "user": "", "port": "22", "source": ""},
@@ -238,6 +239,7 @@ def run_camera(session):
             5: "SSH는 연결됐지만 Pi가 카메라 영상을 시작하지 못했습니다. 터미널의 카메라 메시지를 확인하세요.",
             6: "Pi가 카메라를 찾았지만 프레임을 받지 못했습니다. Pi 전원을 끈 뒤 카메라 리본 연결을 확인하세요.",
             7: "Pi에서 live_preview.py를 찾지 못했습니다. card_vision 폴더 경로와 Pi에 복사한 버전을 확인하세요.",
+            8: "Pi의 모터 서버를 시작하지 못했습니다. 아두이노 USB 연결과 python3-serial 설치를 확인하세요.",
             255: "SSH 연결에 실패했습니다. 터미널에서 주소·로그인·호스트 키 메시지를 확인하세요.",
         }
         return "error", messages.get(ssh.wait(), "Pi에서 영상을 시작하지 못했습니다. 터미널을 확인하세요.")

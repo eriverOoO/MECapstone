@@ -6,7 +6,7 @@ from .card_detector import CardDetector
 from .chip_detector import ChipDetector
 from .geometry import classify, classify_pose, project
 from .temporal import Stabilizer
-from .chip_position import expected_regions
+from .chip_position import expected_regions, position_confirmed
 from ..sources import read_image
 
 
@@ -55,7 +55,14 @@ class VisionPipeline:
         rotation = self.cfg["input"]["rotation"]
         if rotation:
             frame = cv2.rotate(frame, {90:cv2.ROTATE_90_CLOCKWISE,180:cv2.ROTATE_180,270:cv2.ROTATE_90_COUNTERCLOCKWISE}[rotation])
-        return cv2.flip(frame,1) if self.cfg["input"]["mirror"] else frame
+        frame = cv2.flip(frame,1) if self.cfg["input"]["mirror"] else frame
+        homography = self.cfg["input"].get("stage_homography")
+        if homography is not None:
+            # Camera looks at the stage at an angle: show it as seen from straight above, so a
+            # card's long side keeps its true length whichever way the card lies.
+            frame = cv2.warpPerspective(frame, np.asarray(homography, np.float64), (frame.shape[1], frame.shape[0]),
+                                        flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+        return frame
 
     def process_image(self, frame: np.ndarray) -> tuple[np.ndarray, Observation]:
         """Analyze one independent image; motion/stability are not measurable here."""
@@ -96,6 +103,8 @@ class VisionPipeline:
             blur = float(cv2.Laplacian(card_gray,cv2.CV_64F).var())
             brightness = float(card_gray.mean())
             clipped = float(np.mean((card_gray < 8) | (card_gray > 248)))
+            pose_exposure = None
+            position_unconfirmed = False
             candidates, debug = self.chip.detect(result.normalized)
             obs.debug.update(debug)
             ch,cw=result.normalized.shape[:2]
@@ -123,12 +132,19 @@ class VisionPipeline:
                 # Detection is separate from whether this frame may drive an action.
                 obs.chip_detected = (best.score >= self.cfg["chip"]["min_score"] and
                                      (len(candidates)==1 or best.score-candidates[1].score >= self.cfg["chip"]["ambiguity_margin"]))
+                if obs.chip_detected and not position_confirmed(best.box, result.normalized.shape, self.cfg["chip"]):
+                    # Keep the candidate as visible doubt. Dropping it altogether would
+                    # make a card with an unusual contact position look like a back.
+                    position_unconfirmed = True
+                    obs.chip_detected = False
             if self.cfg["card"].get("reflective_stage", False) and obs.chip_detected:
                 # A plain white card can have little surface texture. Measure
                 # sharpness at the verified contacts as well as across the card.
                 x, y, w, h = obs.chip_box
                 patch = card_gray[y:y+h, x:x+w]
                 blur = max(blur, float(cv2.Laplacian(patch, cv2.CV_64F).var()))
+                if self.pose_stabilizer is not None:
+                    pose_exposure = (float(patch.mean()), float(np.mean((patch < 8) | (patch > 248))))
             elif self.pose_stabilizer is not None and not candidates and blur < q["min_blur_variance"]:
                 # A uniform back can be sharp at its outline even with no interior detail.
                 outline = np.zeros_like(gray)
@@ -144,14 +160,24 @@ class VisionPipeline:
                 axis_probe = tuple((result.quad[1]+result.quad[2])/2)
                 _, axis_reason = classify(result.quad, axis_probe, self.cfg["orientation"])
             quality_ok=(blur>=q["min_blur_variance"] and q["min_brightness"]<brightness<q["max_brightness"] and clipped<=q["max_clipped_fraction"])
-            if quality_ok:
+            # A verified contact can be legible on a clipped white or black face.
+            # Absence still requires a usable view of the expected contact regions.
+            pose_quality_ok = quality_ok
+            if pose_exposure is not None:
+                contact_brightness, contact_clipped = pose_exposure
+                pose_quality_ok = (blur >= q["min_blur_variance"]
+                                   and q["min_brightness"] < contact_brightness < q["max_brightness"]
+                                   and contact_clipped <= q["max_clipped_fraction"])
+                obs.debug["quality"].update(contact_brightness=contact_brightness,
+                                            contact_clipped_fraction=contact_clipped)
+            if pose_quality_ok:
                 obs.chip_presence="PRESENT" if obs.chip_detected else "UNCERTAIN" if candidates else "NOT_DETECTED"
             axis=(result.quad[1]-result.quad[0]+result.quad[2]-result.quad[3])/2
             obs.card_axis_angle_deg=float(np.degrees(np.arctan2(axis[1],axis[0]))%180)
             if obs.chip_detected:
                 delta=np.asarray(obs.chip_center)-result.quad.mean(axis=0)
                 obs.chip_direction_deg=float(np.degrees(np.arctan2(delta[1],delta[0]))%360)
-            if blur < q["min_blur_variance"] or not q["min_brightness"] < brightness < q["max_brightness"] or clipped > q["max_clipped_fraction"]:
+            if not quality_ok:
                 obs.reason = "low_image_quality"
             elif motion > q["max_motion"]:
                 obs.reason = "motion_or_first_frame"
@@ -160,7 +186,9 @@ class VisionPipeline:
             elif not candidates:
                 obs.status, obs.reason, obs.score = Status.CHIP_NOT_VISIBLE, "no_chip_candidate", result.score
             else:
-                if best.score < self.cfg["chip"]["min_score"]:
+                if position_unconfirmed:
+                    obs.reason = "chip_position_unconfirmed"
+                elif best.score < self.cfg["chip"]["min_score"]:
                     obs.reason = "weak_chip_candidate"
                 elif len(candidates)>1 and best.score-candidates[1].score < self.cfg["chip"]["ambiguity_margin"]:
                     obs.reason = "ambiguous_chip_candidates"
@@ -168,6 +196,16 @@ class VisionPipeline:
                     obs.reason = "chip_visible_stage_unverified"
                 else:
                     obs.status, obs.reason = classify(result.quad, obs.chip_center, self.cfg["orientation"])
+            if self.pose_stabilizer is not None:
+                if not pose_quality_ok:
+                    obs.pose_reason = "low_image_quality"
+                elif motion > q["max_motion"]:
+                    obs.pose_reason = "motion_or_first_frame"
+                elif position_unconfirmed:
+                    obs.pose_reason = "chip_position_unconfirmed"
+                elif candidates and not obs.chip_detected:
+                    obs.pose_reason = ("weak_chip_candidate" if candidates[0].score < self.cfg["chip"]["min_score"]
+                                       else "ambiguous_chip_candidates")
         return self._finish(source_shape,frame,obs,started,still_image)
 
     def _finish(self,source_shape,frame,obs,started,still_image=False):
@@ -182,6 +220,8 @@ class VisionPipeline:
         matrix=rotate@resize
         if self.cfg["input"]["mirror"]:
             matrix=np.array([[-1,0,fw-1],[0,1,0],[0,0,1]])@matrix
+        if self.cfg["input"].get("stage_homography") is not None:
+            matrix=np.asarray(self.cfg["input"]["stage_homography"],np.float64)@matrix
         inverse = np.linalg.inv(matrix)
         if obs.chip_center is not None:
             obs.chip_source_center=project([obs.chip_center],inverse)[0].tolist()
@@ -197,9 +237,14 @@ class VisionPipeline:
                 obs.chip_image_side = "DOWN" if dy > 0 else "UP"
         if self.pose_stabilizer is not None:
             obs.card_pose = CardPose.UNKNOWN
-            if obs.card_quad is not None and obs.reason != "motion_or_first_frame":
-                quad = project(obs.card_quad, inverse)
-                obs.card_pose = classify_pose(quad, obs.chip_source_center, obs.chip_presence, self.cfg["orientation"])
+            if obs.card_quad is None:
+                obs.pose_reason = "ambiguous_card" if obs.debug.get("card_method") == "ambiguous" else "no_card"
+            elif obs.pose_reason is None:
+                # A stage calibration defines the same axes used by the rectified preview and motor tracking.
+                calibrated = self.cfg["input"].get("stage_homography") is not None
+                quad = obs.card_quad if calibrated else project(obs.card_quad, inverse)
+                chip = obs.chip_center if calibrated else obs.chip_source_center
+                obs.card_pose, obs.pose_reason = classify_pose(quad, chip, obs.chip_presence, self.cfg["orientation"])
             if not still_image:
                 obs.stable_card_pose = self.pose_stabilizer.update(obs.card_pose)
         obs.processing_ms=(time.perf_counter()-started)*1000

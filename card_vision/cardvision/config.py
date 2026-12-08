@@ -14,12 +14,23 @@ def load_config(path: str | Path = DEFAULT_PATH) -> dict:
             raise ValueError(f"Missing configuration section: {section}")
     if cfg["input"]["rotation"] not in (0, 90, 180, 270):
         raise ValueError("input.rotation must be 0, 90, 180 or 270")
+    chip_model = cfg["chip"].get("learned_model")
+    if chip_model is not None:
+        if not isinstance(chip_model, str) or not chip_model:
+            raise ValueError("chip.learned_model must be a model path or null")
+        cfg["chip"]["learned_model"] = str((Path(path).resolve().parent / chip_model).resolve())
     height = cfg["input"].get("height")
     if height is not None and (type(height) is not int or height < 1):
         raise ValueError("input.height must be null or a positive integer")
     maximum=cfg["input"].get("max_dimension")
     if maximum is not None and (not isinstance(maximum,int) or isinstance(maximum,bool) or maximum<64):
         raise ValueError("input.max_dimension must be null or an integer >=64")
+    homography = cfg["input"].setdefault("stage_homography", None)
+    if homography is not None:
+        if (not isinstance(homography, list) or len(homography) != 3 or
+                not all(isinstance(row, list) and len(row) == 3 and
+                        all(isinstance(v, (int, float)) and math.isfinite(v) for v in row) for row in homography)):
+            raise ValueError("input.stage_homography must be null or a 3x3 list (tools/calibrate_stage.py)")
     recognition=cfg.setdefault("recognition",{})
     if not isinstance(recognition,dict) or not isinstance(recognition.setdefault("enabled",False),bool):
         raise ValueError("recognition.enabled must be boolean")
@@ -112,6 +123,12 @@ def load_config(path: str | Path = DEFAULT_PATH) -> dict:
                 or not math.isfinite(value) or not lower<value<upper):
             raise ValueError(f"chip.{key} must be finite and between {lower} and {upper}")
     region = chip.setdefault("expected_region",[.12,.32,.32,.58])
+    confirmation = chip.get("confirmation_region")
+    if confirmation is not None and (
+            not isinstance(confirmation, list) or len(confirmation) != 4
+            or not all(type(v) in (int, float) and math.isfinite(v) for v in confirmation)
+            or not (0 <= confirmation[0] < confirmation[2] < .5 and 0 <= confirmation[1] < confirmation[3] <= 1)):
+        raise ValueError("chip.confirmation_region must be a normalized rectangle on the left half or null")
     margin = chip.setdefault("position_margin",[.02,.04])
     if (not isinstance(region,(list,tuple)) or len(region)!=4
             or not all(isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) for v in region)
