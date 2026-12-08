@@ -11,6 +11,7 @@ card:
   fixed_roi: null               # optional stage SEARCH window [x, y, width, height]
   roi_padding_fraction: 0.10    # extra margin per side; not a card-edge constraint
   reflective_stage: true
+  contour_recovery: true        # recover faint outlines in color or against the empty-stage reference
   min_area_fraction: 0.020
   max_area_fraction: 0.115      # exclude the turntable/hopper perimeter
   aspect_ratio: 1.586
@@ -26,6 +27,7 @@ card:
     min_rectangularity: 0.80
 chip:
   learned_model: models/rig_chip.npz # trained contact detector; null uses only the image rules
+  contact_verification: true   # verify low-contrast contact candidates inside the configured regions
   hsv_lower: [6, 13, 40]
   hsv_upper: [42, 255, 255]
   min_area_fraction: 0.008
@@ -56,6 +58,7 @@ orientation:
   center_dead_zone: 0.22
 stability:
   frames: 5                   # consecutive processed observations, not UI redraws
+  hold_frames: 8              # missed detections bridged with the last stable pose (~0.3-0.4 s); a card cannot vanish between frames
 control:
   max_flips: 1
   max_rotations: 1
@@ -89,6 +92,7 @@ auto:                          # live_preview.py --motors: vision auto mode (mot
   pose_timeout_seconds: 10     # no stable pose this long after a move -> ERROR
   max_moves: 12                # per card (back card: 2 align + hold, flip, flip back, release, turn)
   card_gone_frames: 10         # frames without a card that count as "card removed"
+  card_hold_frames: 8          # shorter gaps are missed detections: keep the last angle (card can't vanish)
   card_present_frames: 5       # frames with a card before pre_steps start
 output:
   directory: outputs

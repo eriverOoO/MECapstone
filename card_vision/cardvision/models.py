@@ -67,6 +67,7 @@ class Observation:
     chip_image_side: str | None = None
     card_pose: CardPose | None = None
     stable_card_pose: CardPose | None = None
+    pose_held: bool = False  # stable pose carried over a short run of missed detections
     pose_reason: str | None = None
 
     @property

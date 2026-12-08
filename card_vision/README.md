@@ -1,6 +1,6 @@
 # 카드 IC칩 비전 · 동작 시뮬레이터
 
-녹화 영상과 JPG/JPEG/PNG 등의 이미지에서 카드와 IC칩 후보를 찾고, 검출 위치·카드 상태·다음 동작을 표시하는 CPU용 Python/OpenCV 프로토타입입니다. 폴더 단위 이미지 Batch Test도 지원합니다. 영상 입력, 비전 처리, 동작 판단을 분리했습니다. **모터 명령은 전부 시뮬레이션이며 하드웨어 출력 코드는 없습니다.**
+녹화 영상과 JPG/JPEG/PNG 등의 이미지에서 카드와 IC칩 후보를 찾고, 검출 위치·카드 상태·다음 동작을 표시하는 CPU용 Python/OpenCV 프로토타입입니다. 폴더 단위 이미지 Batch Test도 지원합니다. 영상 입력, 비전 처리, 동작 판단을 분리했습니다. `main.py`의 동작은 모의(Mock) 장치이며 모터를 움직이지 않습니다. 실제 기구는 Raspberry Pi에서 `rig_link.py`(카메라·비전·자동 제어)와 `motor_server.py`(아두이노)가 제어합니다. [Pi 실시간 경로](#raspberry-pi-실시간-경로) · [모터 제어](../arduino/README.md)
 
 실제 카드 영상은 아직 제공되지 않았습니다. 합성 데이터로 코드 실행과 상태 전이를 검증했으며, 실제 카드·반사·가림·카메라 변경에 대한 정확도는 측정하지 않았습니다. `CHIP_NOT_VISIBLE`은 뒷면의 확정 판정이 아닙니다. 규칙 기반 검출기의 한계로 칩을 놓칠 수 있습니다.
 
@@ -9,7 +9,7 @@
 현재 작업 폴더의 `.deps`에 실행에 필요한 패키지를 설치해 두었습니다. 시스템 기본 `python`은 OpenCV가 없는 MSYS Python이므로 이 PC에서는 아래 래퍼가 준비된 Python을 선택합니다. PowerShell에서:
 
 ```powershell
-cd 'C:\Users\shang\OneDrive\바탕 화면\MECapstone\card_vision'
+cd card_vision
 .\python.ps1 tools/generate_demo.py
 .\python.ps1 main.py --source data/test/demo_correct.avi
 ```
@@ -260,6 +260,38 @@ ffmpeg -i input.MOV -an -c:v libx264 -pix_fmt yuv420p -crf 18 -movflags +faststa
 
 이 명령은 일반적인 코덱 변환입니다. HDR을 SDR로 올바르게 톤매핑하는 것까지 보장하지 않으므로 과노출·색상 문제가 있으면 SDR 원본을 먼저 사용하세요. OpenCV의 자동 회전 메타데이터 처리 이후에 설정의 회전을 적용합니다. 올바른 실제 방향을 UI로 확인하세요. FFmpeg 자체는 이 프로젝트에 포함하지 않습니다.
 
+## Raspberry Pi 실시간 경로
+
+PC의 [리그 콘솔](../pi_connect/README.md)이 SSH로 `rig_link.py`를 실행합니다. 직접 실행할 때는 Pi의 이 폴더에서:
+
+```bash
+python3 rig_link.py                      # 카메라 자동 선택(CSI → USB), 아두이노 자동 탐색
+python3 rig_link.py --camera usb:0 --serial /dev/ttyACM0
+python3 rig_link.py --camera demo --fake --no-auto   # 하드웨어 없이 (합성 카메라, 가짜 아두이노)
+```
+
+- 캡처 스레드가 프레임을 `prepare()`(크기·회전·기울기 보정)한 직후 인코더로 보내고, 비전 스레드는 그중 최신 프레임만 처리합니다. 비전이 느려도 영상은 늦어지지 않습니다.
+- 비전 결과는 자동 제어(`cardvision/auto.py`의 `AutoController`, 회전판 카메라 정지)와 콘솔 오버레이에 쓰입니다.
+- `live_preview.py`는 같은 비전을 ffplay 미리보기(Pi Connect)로 보여 주는 기존 경로입니다(`--motors`로 자동 모드 참여).
+
+### 카메라 기울기 보정
+
+카메라가 판을 비스듬히 내려다보면 한 방향이 짧아 보여, 세로로 놓인 카드를 놓치거나 가로로 읽을 수 있습니다. 카드 한 장을 판 가운데 평평하게 놓고:
+
+```bash
+python3 tools/calibrate_stage.py --picamera            # 지금 프레임으로 측정해 config_turntable.yaml에 저장
+python3 tools/calibrate_stage.py --image stage.jpg --dry-run
+python3 tools/calibrate_stage.py --clear               # 보정 제거
+```
+
+카드 네 꼭짓점을 실제 85.6 × 54 mm 비율의 직사각형으로 옮기는 원근 변환(`input.stage_homography`)을 저장합니다. 합성 영상에서는 약 37° 기울기에서 보정 전 세로 카드 10장 중 4장만 세로로 읽혔고, 보정 후 10장 모두 맞았습니다. 실제 카메라에서는 아직 측정하지 않았습니다.
+
+### 검출이 잠깐 끊길 때
+
+판 위의 카드는 프레임 사이에 사라질 수 없습니다. 그래서 반사·흔들림으로 검출이 몇 프레임 끊겨도 직전 결과를 유지합니다.
+- `stability.hold_frames`(기본 8): 이만큼의 연속 미검출은 직전의 안정된 판별(`stable_card_pose`)을 유지합니다(`pose_held`). 다른 판별로 바뀌려면 여전히 `stability.frames`개 연속 일치가 필요하고, 더 길게 안 보이면 카드가 없는 것으로 처리합니다.
+- `auto.card_hold_frames`(기본 8): 자동 제어도 같은 길이의 공백 동안 직전 카드 각도와 "카드 있음"을 유지합니다. `card_gone_frames`(10)보다 오래 안 보이면 카드를 치운 것으로 봅니다.
+
 ## 구조와 하드웨어 이식
 
 ```text
@@ -272,17 +304,23 @@ cardvision/
   vision/chip_detector.py     교체 가능한 OpenCV 후보 검출기
   vision/geometry.py          좌표 변환·방향 판정
   vision/pipeline.py          화질·움직임·관측·연속 안정화
-  vision/temporal.py          카메라/OpenCV와 독립적인 연속 관측 필터
-  control.py                  상태 머신 / Actuator Protocol / MockActuator
+  vision/temporal.py          카메라/OpenCV와 독립적인 연속 관측 필터 (짧은 미검출 유지)
+  auto.py                     실기 자동 제어: 앞/뒷면 흐름, 카메라 정지, 착지 기울기 보정
+  motors.py                   아두이노 프로토콜 v8 / MotorBus / 모터 서버 / 가짜 아두이노
+  control.py                  상태 머신 / Actuator Protocol / MockActuator (main.py용)
   ui.py                       오버레이·중간 처리 창
   config.py                   YAML 검증
   logging_utils.py            메타데이터·명시적 이미지 저장
-tools/                        합성 데이터 생성 / 평가
+rig_link.py                   Pi: 리그 콘솔용 세션 (카메라·비전·모터·상태)
+live_preview.py               Pi: 판별 미리보기 스트림 (Pi Connect)
+motor_server.py, motorctl.py  Pi: 시리얼 포트를 가진 모터 서버와 명령줄
+motors.json                   모터 번호·종류·속도 보정·정렬 팔 위치
+tools/                        합성 데이터 생성 / 평가 / calibrate_stage.py / simulate_auto.py
 tests/                        하드웨어 없이 실행하는 테스트
 ```
 
 웹캠: `python main.py --camera 0`. Raspberry Pi OS에서 Picamera2를 별도로 설치한 뒤 `python main.py --picamera --headless`를 사용할 수 있도록 어댑터를 준비했습니다. 이 경로는 실제 Pi에서 검증하지 않았습니다. 카메라 드라이버가 BGR 프레임과 인덱스·시간을 반환하면 동일한 비전 코드를 사용합니다. 해상도·조명·노출·화각이 바뀌면 다시 튜닝하고 측정해야 합니다. Pi의 실시간 속도는 아직 측정하지 않았습니다.
 
-미래 MCU 연동은 `Actuator.submit(command)`와 `poll()`의 `(command_id, success)` 이벤트를 구현하고 `Controller.acknowledge()`에 전달하는 구조입니다. 비전이 모터를 직접 제어하지 않습니다. 실제 연동 시 비동기 완료, 긴급 정지, 명령 중복 방지, 하드웨어 실패 처리와 reset/abort 절차를 구현해야 합니다. 지금의 `r` 초기화는 모의 장치 전용입니다. 처리 중 상태는 ANALYZING, FLIPPING, ROTATING, VERIFYING, INSERTING, COMPLETED, ERROR로 구분하며 캡처는 입력 루프에서 수행합니다.
+`main.py`의 `Controller`는 모의 장치(`MockActuator`)로만 동작합니다. 실제 기구는 별도 경로(`auto.py` → `motor_server.py` → 아두이노)로 제어하며, 비동기 완료(`DONE`), 킬스위치, 인터록, 하트비트는 [모터 제어](../arduino/README.md)에 정리했습니다. 지금의 `r` 초기화는 모의 장치 전용입니다. 처리 중 상태는 ANALYZING, FLIPPING, ROTATING, VERIFYING, INSERTING, COMPLETED, ERROR로 구분하며 캡처는 입력 루프에서 수행합니다.
 
 처음에는 카메라를 고정하고 3~5종 카드의 정방향·역방향·뒷면을 촬영하세요. 카드번호를 가린 위치가 칩·외곽을 가리지 않도록 하고, 일반 조명과 반사를 포함하세요. 튜닝 영상과 평가 영상은 카드 종류/촬영 세션 단위로 분리해야 범용성을 확인할 수 있습니다.

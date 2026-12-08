@@ -89,8 +89,11 @@ def sync_command(project_dir: str) -> str:
 
 
 class Panel:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, parent: tk.Misc | None = None):
+        """parent: build inside this frame (embedded in the rig console) instead of the whole window."""
         self.root = root
+        self.parent = parent if parent is not None else root
+        self.embedded = parent is not None
         self.process: subprocess.Popen | None = None
         self.messages: queue.Queue = queue.Queue()
         self.rows: dict[str, dict] = {}
@@ -111,10 +114,11 @@ class Panel:
         self.camera_text = tk.StringVar(root, value="카메라 정지: 카메라 미리보기(자동 모드) 꺼짐")
         self.status = tk.StringVar(root, value="연결 대기 중")
 
-        root.title("MECapstone | 모터 테스트")
-        root.configure(background=BACKGROUND)
-        root.minsize(700, 540)
-        root.protocol("WM_DELETE_WINDOW", self.close)
+        if not self.embedded:
+            root.title("MECapstone | 모터 테스트")
+            root.configure(background=BACKGROUND)
+            root.minsize(700, 540)
+            root.protocol("WM_DELETE_WINDOW", self.close)
         self.build()
         root.after(100, self.pump)
 
@@ -140,8 +144,9 @@ class Panel:
                         font=("Malgun Gothic", 11, "bold"))
         style.map("Accent.TButton", background=[("active", "#004d44")])
 
-        top = ttk.Frame(self.root, padding=(16, 14, 16, 6))
-        top.pack(fill="x")
+        top = ttk.Frame(self.parent, padding=(16, 14, 16, 6))
+        if not self.embedded:  # the rig console has its own connection bar
+            top.pack(fill="x")
         host = self.pi_fields.get("host") or "(Pi Connect에서 주소 설정)"
         ttk.Radiobutton(top, text="이 PC에서 시뮬레이션 (하드웨어 없음)", value="sim",
                         variable=self.target_kind).grid(row=0, column=0, sticky="w")
@@ -154,9 +159,9 @@ class Panel:
         self.connect_button = ttk.Button(top, text="연결", style="Accent.TButton", command=self.toggle_connection)
         self.connect_button.grid(row=0, column=3, rowspan=2, padx=(16, 0))
         top.columnconfigure(0, weight=1)
-        ttk.Label(self.root, textvariable=self.status, padding=(16, 0)).pack(fill="x")
+        ttk.Label(self.parent, textvariable=self.status, padding=(16, 0)).pack(fill="x")
 
-        kill = ttk.Frame(self.root, padding=(16, 8, 16, 0))
+        kill = ttk.Frame(self.parent, padding=(16, 2 if self.embedded else 8, 16, 0))
         kill.pack(fill="x")
         self.kill_button = ttk.Button(kill, text="비상정지 (킬)", style="Kill.TButton",
                                       command=lambda: self.send("estop"))
@@ -166,11 +171,11 @@ class Panel:
         self.kill_label = ttk.Label(kill, text="", style="KillState.TLabel")
         self.kill_label.pack(side="left", padx=8)
 
-        self.motor_frame = ttk.Frame(self.root, style="Card.TFrame", padding=12)
-        self.motor_frame.pack(fill="x", padx=16, pady=10)
+        self.motor_frame = ttk.Frame(self.parent, style="Card.TFrame", padding=12)
+        self.motor_frame.pack(fill="x", padx=16, pady=4 if self.embedded else 10)
         ttk.Label(self.motor_frame, text="연결하면 모터 목록이 나타납니다.", style="Muted.TLabel").grid(row=0, column=0)
 
-        bottom = ttk.Frame(self.root, padding=(16, 0))
+        bottom = ttk.Frame(self.parent, padding=(16, 0))
         bottom.pack(fill="x")
         ttk.Label(bottom, text="ms 직접 회전(속도 측정용)").pack(side="left")
         ttk.Entry(bottom, textvariable=self.ms_value, width=8).pack(side="left", padx=6)
@@ -181,16 +186,17 @@ class Panel:
         self.restart_button = ttk.Button(bottom, text="서버 재시작", command=self.restart_server)
         self.restart_button.pack(side="right")
 
-        camera = ttk.Frame(self.root, padding=(16, 6, 16, 0))
+        camera = ttk.Frame(self.parent, padding=(16, 6, 16, 0))
         camera.pack(fill="x")
         self.camera_check = ttk.Checkbutton(camera, text="각도 버튼을 카메라로 정지", variable=self.camera_stop,
                                             command=self.refresh_buttons)
         self.camera_check.pack(side="left")
         ttk.Label(camera, textvariable=self.camera_text).pack(side="left", padx=10)
 
-        self.log = tk.Text(self.root, height=12, wrap="none", background=SURFACE, foreground=INK,
+        self.log = tk.Text(self.parent, height=4 if self.embedded else 12, wrap="none", background=SURFACE,
+                           foreground=INK,
                            relief="flat", font=("Consolas", 9))
-        self.log.pack(fill="both", expand=True, padx=16, pady=(10, 16))
+        self.log.pack(fill="both", expand=True, padx=16, pady=(4, 8) if self.embedded else (10, 16))
         self.set_connected(False)
 
     def build_rows(self, motors: list[dict]) -> None:
@@ -234,7 +240,8 @@ class Panel:
             self.show_rev(name, motor["ms_per_rev"])
             self.show_motor(name, motor.get("turn_id"), motor.get("last"))
         self.refresh_buttons()
-        self.root.geometry("")  # grow to fit every button
+        if not self.embedded:
+            self.root.geometry("")  # grow to fit every button
 
     def build_arm_row(self, row: int, motor: dict, state, buttons: list) -> None:
         name, column = motor["name"], 2

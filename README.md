@@ -1,10 +1,39 @@
-# MECapstone — 카드 IC칩 비전 및 정렬 판단
+# MECapstone — 카드 IC칩 비전 판별과 정렬 기구 제어
 
-녹화 영상·단일 이미지에서 카드와 IC 접점을 검출하고, 카드 방향과 필요한 기구 동작을 시각화하는 Python/OpenCV 프로젝트입니다. 파일 입력·비전 처리·동작 판단을 분리해 PC에서 검증한 후 Raspberry Pi와 실제 카메라에 연결할 수 있도록 구성했습니다.
+떨어진 카드를 카메라로 보고 앞뒷면과 칩 방향을 판별한 뒤, 회전판·뒤집기·정렬 팔 서보로 칩이 정해진 방향을 향하게 맞추는 프로젝트입니다.
 
-Windows의 Launch Pi Connect.cmd에서 영상과 카드 판별 결과를 함께 볼 수 있습니다. [설치 및 지연 비교](pi_connect/README.md)
+```
+Windows PC ── 리그 콘솔 (상태 · 카메라+비전 화면 · 모터 버튼)
+   │  SSH (명령·상태)  +  직접 TCP (저지연 영상)
+Raspberry Pi ── rig_link.py: 카메라 → 비전 → 자동 제어
+   │  USB 시리얼 (motor_server.py가 혼자 사용)
+Arduino (CardMotors v8) ── 회전판 · 뒤집기 · 정렬 팔 서보, 킬스위치
+```
 
-## 실행
+| 폴더 | 내용 | 안내 |
+|---|---|---|
+| `card_vision/` | 카드·칩 검출, 앞뒷면·방향 판별, 자동 제어, Pi 실행 코드 | [비전](card_vision/README.md) · [실기 정렬](card_vision/RIG_ALIGNMENT.md) |
+| `arduino/` | 서보 3개 펌웨어 (프로토콜 v8, 킬스위치, 인터록, 하트비트) | [모터 제어](arduino/README.md) |
+| `pi_connect/` | Windows용 리그 콘솔, Pi Connect, 모터 패널 | [Pi 연결](pi_connect/README.md) |
+| `camera_capture/` | PC 웹캠 영상 보기와 캡처 | [카메라 캡처](camera_capture/README.md) |
+
+## 빠른 시작
+
+1. **하드웨어 없이**: `Launch Rig Console.cmd` → **시뮬레이션** → **연결**. 합성 카메라와 가짜 아두이노로 화면·버튼·인터록을 시험합니다.
+2. **실제 장비**:
+   1. 아두이노에 `arduino/CardMotors/CardMotors.ino`를 올리고 킬스위치(D2, NC)와 서보 전원을 배선합니다. [배선](arduino/README.md#1-하드웨어)
+   2. 리그 콘솔에서 **Raspberry Pi**를 고르고 **Pi로 코드 복사** → **연결**.
+   3. 모터 속도를 보정하고, 카메라가 기울어 있으면 `tools/calibrate_stage.py`로 보정합니다.
+3. **동작 흐름 영상**: `card_vision/tools/simulate_auto.py`가 착지 상태 8가지(앞면 4방향, 뒷면 3가지, 킬스위치)의 제어 과정을 영상으로 만듭니다.
+
+## 동작 흐름
+
+1. 카드가 떨어지면 정렬 팔이 한 번 눌러 정렬합니다.
+2. **앞면**: 회전판을 돌려 칩이 아래(`FRONT_DOWN`)를 향하게 합니다. 회전은 카메라로 각도를 재며 멈추고, 착지할 때 비스듬히 놓인 각도도 보정합니다.
+3. **뒷면**: 정렬 팔로 카드를 잡고 180° 뒤집어 칩 방향을 확인한 뒤, 되뒤집고 팔을 올리고 기억한 방향으로 회전판을 돌립니다.
+4. 킬스위치를 누르면 모든 서보가 즉시 멈추고, 풀고 해제할 때까지 명령을 거절합니다.
+
+## 비전만 PC에서 실행
 
 Python 3.10 이상을 사용합니다. Windows PowerShell 예시:
 
@@ -25,18 +54,12 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-Linux에서는 `python3 -m venv .venv`, `.venv/bin/python`을 사용합니다. 파일 선택창·재생 키·Headless·정답 라벨·설정은 [상세 사용 설명](card_vision/README.md)을 참고하세요.
+Linux에서는 `python3 -m venv .venv`, `.venv/bin/python`을 사용합니다. `main.py`의 동작 표시는 모의 장치이며 모터를 움직이지 않습니다. 파일 선택창·재생 키·Headless·정답 라벨·설정은 [상세 사용 설명](card_vision/README.md)을 참고하세요.
 
-## 구현 내용
+## 현재 검증 범위
 
-- 카드 외곽·원근 보정, 금색/은색 IC 접점 후보 검출 및 방향 판단.
-- 카드보다 넉넉한 고정 검색창과 각 방향 추가 여백 설정.
-- 프레임 안정화 및 동작 완료 신호를 기다리는 상태 머신.
-- `FLIP → 재확인`, `ROTATE_180 → 재확인`, `INSERT` 모의 동작.
-- JPG/JPEG/PNG 등 단일 이미지 검토, 하위 폴더별 Batch 비교, 선택적 정답 라벨 평가.
-- 중간 처리 화면, 메타데이터 로그, 명시적으로 선택하는 결과 이미지 저장.
-
-**실제 모터 출력은 구현하지 않았습니다.** 모든 동작은 Mock Actuator입니다. 이미지 모드는 동작 제안만 표시하며 명령을 발생시키지 않습니다.
+- **이 PC에서 확인**: 하드웨어 없는 테스트(통과하지 않는 홀로그램 회귀 테스트 1개 제외), 펌웨어 컴파일(대체 Servo 헤더), 동작 시뮬레이션 8가지, 리그 콘솔 시뮬레이션 연결(30 fps 표시, 직접 TCP 영상).
+- **아직 확인 안 함**: 실제 서보·킬스위치 배선, 실제 Pi에서의 리그 콘솔 연결과 영상 지연, 실제 카메라에서의 판별 정확도와 카메라 정지 정확도, 뒷면 흐름의 실제 기구 동작.
 
 ## 카드 이미지 검증 결과
 

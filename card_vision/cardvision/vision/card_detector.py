@@ -100,6 +100,28 @@ class CardDetector:
             debug["card_method"] = method
         return candidates
 
+    def _recover_reference_outline(self, frame: np.ndarray, bounds: tuple, debug: dict) -> list:
+        candidates = []
+        for mask in self.background.recovery_masks(frame, bounds):
+            found = self._mask_candidates(mask, bounds, preserve_perspective=True)
+            if found:
+                debug["foreground_mask"] = mask
+                candidates.extend(found)
+        if candidates:
+            debug["card_method"] = "background_reference_recovery"
+        return candidates
+
+    def _recover_color_outline(self, frame: np.ndarray, bounds: tuple, debug: dict) -> list:
+        """Find card borders with contrast in color but little contrast in grayscale."""
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+        _, a, b = cv2.split(cv2.GaussianBlur(lab, (3, 3), 0))
+        chroma_edges = cv2.bitwise_or(cv2.Canny(a, 8, 24), cv2.Canny(b, 8, 24))
+        chroma_edges = cv2.morphologyEx(chroma_edges, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        candidates = self._edge_candidates(chroma_edges, bounds, frame, debug, approximation=.032)
+        if candidates:
+            debug["card_method"] = "reflective_color_edges"
+        return candidates
+
     def _reflective_candidates(self, frame: np.ndarray, gray: np.ndarray, bounds: tuple, debug: dict) -> list:
         """Separate dark cards and colored cards from a mostly neutral turntable."""
         x0, y0, x1, y1 = bounds
@@ -153,6 +175,8 @@ class CardDetector:
             # A match against an empty view suppresses stationary tape edges that can
             # otherwise form a plausible rectangle on just one part of the card.
             candidates = self._background_candidates(frame, bounds, debug)
+            if not candidates and self.cfg.get("contour_recovery", False):
+                candidates = self._recover_reference_outline(frame, bounds, debug)
         elif reflective:
             # Keep the plain pass for dark card backs and recover pale borders
             # with local contrast. Both must still produce real closed quads.
@@ -174,6 +198,8 @@ class CardDetector:
                 candidates = self._reflective_candidates(frame, gray, bounds, debug)
             if not candidates:
                 candidates = self._background_candidates(frame, bounds, debug)
+            if not candidates and reflective and self.cfg.get("contour_recovery", False):
+                candidates = self._recover_color_outline(frame, bounds, debug)
         if candidates:
             # Reject two distinct card-sized objects, but tolerate duplicate edge contours.
             candidates.sort(key=lambda c: c[0], reverse=True)
