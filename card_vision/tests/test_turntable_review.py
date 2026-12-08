@@ -79,6 +79,24 @@ class TurntableReviewTests(unittest.TestCase):
         stage[212:328, 388:572] = 192
         self.assertEqual(pipeline.process_image(stage)[1].card_pose, CardPose.BACK_HORIZONTAL)
 
+    def test_overexposed_card_can_have_a_legible_chip(self):
+        pipeline = VisionPipeline(load_config(PROFILE))
+        stage = np.full((540, 960, 3), 150, dtype=np.uint8)
+        stage[202:338, 372:588] = 255
+        _, blank = pipeline.process_image(stage)
+        self.assertEqual(blank.card_pose, CardPose.UNKNOWN)
+        self.assertEqual(blank.pose_reason, "low_image_quality")
+
+        cv2.rectangle(stage, (532, 263), (560, 284), (96, 177, 211), cv2.FILLED)
+        for x in (540, 551):
+            cv2.line(stage, (x, 265), (x, 282), (58, 85, 101), 1)
+        for y in (270, 277):
+            cv2.line(stage, (534, y), (558, y), (58, 85, 101), 1)
+        _, front = pipeline.process_image(stage)
+        self.assertGreater(front.debug["quality"]["clipped_fraction"], .90)
+        self.assertEqual(front.card_pose, CardPose.FRONT_RIGHT)
+        self.assertEqual(front.pose_reason, "chip_confirmed")
+
     def test_missing_card_clears_stable_pose_and_resets_evidence(self):
         config = load_config(PROFILE)
         pipeline = VisionPipeline(config)

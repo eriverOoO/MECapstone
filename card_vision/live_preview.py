@@ -1,6 +1,7 @@
 """Stream annotated camera frames as MPEG-TS on stdout, or measure the Pi locally."""
 
 import argparse
+from collections import Counter
 from datetime import datetime
 import json
 from pathlib import Path
@@ -16,6 +17,19 @@ import numpy as np
 from cardvision.config import load_config
 from cardvision.sources import CameraSource, PiCameraSource, VideoSource
 from cardvision.vision.pipeline import VisionPipeline
+
+
+POSE_HINTS = {
+    "no_card": "Card outline missing",
+    "ambiguous_card": "Multiple outlines",
+    "low_image_quality": "Check focus / glare",
+    "motion_or_first_frame": "Hold card still",
+    "weak_chip_candidate": "Chip detail too weak",
+    "ambiguous_chip_candidates": "Multiple chip candidates",
+    "card_off_axis": "Align card horizontally or vertically",
+    "chip_near_center": "Chip position uncertain",
+    "chip_unconfirmed": "Chip not confirmed",
+}
 
 
 def encoder_command(ffmpeg, width, height, fps, *, live):
@@ -39,6 +53,11 @@ def annotate(frame, observation, capture_clock, wait_ms):
             cv2.polylines(image, [np.rint(observation.chip_polygon).astype(np.int32)], True, color, 2)
         stable = observation.stable_card_pose.value
         heading = f"{stable}   |   Frame: {observation.card_pose.value}"
+        if stable == "UNKNOWN":
+            hint = ("Waiting for consistent frames" if observation.card_pose.value != "UNKNOWN"
+                    else POSE_HINTS.get(observation.pose_reason))
+            if hint:
+                heading += f"   |   {hint}"
         detail = f"Pi {capture_clock}   Read wait {wait_ms:.0f} ms   Vision {observation.processing_ms:.0f} ms"
     else:
         heading = "Camera preview"
@@ -60,7 +79,7 @@ def run(args):
     if not args.benchmark and not ffmpeg:
         raise OSError("FFmpeg is required on the Pi (sudo apt install ffmpeg)")
     if args.picamera:
-        source = PiCameraSource(width, height, low_latency=True)
+        source = PiCameraSource(width, height, low_latency=True, autofocus=True)
     elif args.camera is not None:
         source = CameraSource(args.camera, width, height=height, low_latency=True)
     else:
@@ -71,6 +90,8 @@ def run(args):
     started = monotonic()
     read_total_ms = 0.0
     vision_total_ms = 0.0
+    pose_counts = Counter()
+    pose_reasons = Counter()
     try:
         while not args.max_frames or count < args.max_frames:
             read_start = perf_counter()
@@ -85,6 +106,9 @@ def run(args):
                 vision_total_ms += observation.processing_ms
             count += 1
             if args.benchmark:
+                if observation is not None:
+                    pose_counts[observation.stable_card_pose.value] += 1
+                    pose_reasons[observation.pose_reason] += 1
                 continue
             if encoder is None:
                 frame_height, frame_width = frame.shape[:2]
@@ -95,9 +119,12 @@ def run(args):
         if count == 0:
             raise OSError("Could not read a camera frame")
         if args.benchmark:
-            print(json.dumps({"frames": count, "loop_fps": round(count / (monotonic() - started), 2),
-                              "mean_read_wait_ms": round(read_total_ms / count, 2),
-                              "mean_vision_ms": round(vision_total_ms / count, 2) if pipeline is not None else None}))
+            report = {"frames": count, "loop_fps": round(count / (monotonic() - started), 2),
+                      "mean_read_wait_ms": round(read_total_ms / count, 2),
+                      "mean_vision_ms": round(vision_total_ms / count, 2) if pipeline is not None else None}
+            if pipeline is not None:
+                report.update(stable_poses=pose_counts, pose_reasons=pose_reasons)
+            print(json.dumps(report))
         if encoder is not None:
             encoder.stdin.close()
             if encoder.wait(timeout=4):

@@ -67,6 +67,7 @@ class Observation:
     chip_image_side: str | None = None
     card_pose: CardPose | None = None
     stable_card_pose: CardPose | None = None
+    pose_reason: str | None = None
 
     @property
     def card_class(self) -> str:
@@ -103,6 +104,7 @@ class Observation:
         if self.card_pose is not None:
             record["card_pose"] = self.card_pose.value
             record["stable_card_pose"] = self.stable_card_pose.value if self.stable_card_pose is not None else None
+            record["pose_reason"] = self.pose_reason
         return record
 
 
