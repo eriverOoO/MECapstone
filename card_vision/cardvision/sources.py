@@ -97,7 +97,8 @@ class CameraSource:
 
 class PiCameraSource:
     """Optional adapter; requires Picamera2 on Raspberry Pi OS."""
-    def __init__(self, width: int, height: int | None = None, *, low_latency: bool = False):
+    def __init__(self, width: int, height: int | None = None, *, low_latency: bool = False,
+                 autofocus: bool = False):
         from picamera2 import Picamera2
         import time
         self.camera = Picamera2()
@@ -105,6 +106,10 @@ class PiCameraSource:
         self.camera.configure(self.camera.create_video_configuration(
             main={"size": (width, height if height is not None else width * 3 // 4), "format": "RGB888"},
             queue=not low_latency))
+        if autofocus and "AfMode" in self.camera.camera_controls:
+            from libcamera import controls
+
+            self.camera.set_controls({"AfMode": controls.AfModeEnum.Continuous})
         self.camera.start()
         self.index, self.fps, self.started = 0, 30.0, time.monotonic()
 

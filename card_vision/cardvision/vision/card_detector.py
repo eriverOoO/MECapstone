@@ -18,7 +18,7 @@ class CardResult:
 class CardDetector:
     def __init__(self, cfg: dict):
         self.cfg = cfg
-        self.background=StageBackground(cfg.get("background",{}))
+        self.background=StageBackground(cfg.get("background",{}), compensate_exposure=cfg.get("reflective_stage", False))
 
     def set_background(self, frame: np.ndarray | None) -> None:
         self.background.set_reference(frame)
@@ -55,7 +55,7 @@ class CardDetector:
             candidates.append((area,score,candidate+np.array([x0,y0],np.float32)))
         return candidates
 
-    def _mask_candidates(self, mask: np.ndarray, bounds: tuple[int,int,int,int]) -> list:
+    def _mask_candidates(self, mask: np.ndarray, bounds: tuple[int,int,int,int], *, preserve_perspective=False) -> list:
         height,width=mask.shape
         x0,y0,x1,y1=bounds
         contours,_=cv2.findContours(mask[y0:y1,x0:x1],cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
@@ -77,6 +77,11 @@ class CardDetector:
             if error>self.cfg["aspect_tolerance"]:
                 continue
             candidate=order_quad(cv2.boxPoints(rect))
+            if preserve_perspective:
+                hull = cv2.convexHull(contour)
+                corners = cv2.approxPolyDP(hull, .025 * cv2.arcLength(hull, True), True)
+                if len(corners) == 4 and cv2.contourArea(corners) >= .82 * rect_area:
+                    candidate = order_quad(corners)
             if (candidate[:,0].min()<3 or candidate[:,1].min()<3 or candidate[:,0].max()>x1-x0-4 or candidate[:,1].max()>y1-y0-4):
                 continue
             score=float(.6*(1-error)+.4*min(1.,rectangularity))
@@ -89,7 +94,8 @@ class CardDetector:
         if mask is None:
             return []
         debug["foreground_mask"] = mask
-        candidates = self._mask_candidates(mask, bounds)
+        candidates = self._mask_candidates(mask, bounds, preserve_perspective=(
+            method == "background_reference" and self.cfg.get("reflective_stage", False)))
         if candidates:
             debug["card_method"] = method
         return candidates
@@ -142,7 +148,12 @@ class CardDetector:
         # The window bounds are never used as the card corners. Detection inside
         # the window verifies presence and preserves chip-to-card coordinates.
         bounds=(x0,y0,x1,y1)
-        if reflective:
+        use_reference = reflective and self.background.reference_lab is not None and self.background.cfg["enabled"]
+        if use_reference:
+            # A match against an empty view suppresses stationary tape edges that can
+            # otherwise form a plausible rectangle on just one part of the card.
+            candidates = self._background_candidates(frame, bounds, debug)
+        elif reflective:
             # Keep the plain pass for dark card backs and recover pale borders
             # with local contrast. Both must still produce real closed quads.
             candidates = self._edge_candidates(edges, bounds, frame, debug, approximation=.04)
@@ -156,12 +167,13 @@ class CardDetector:
             debug["enhanced_contours"] = enhanced_debug["contours"]
         else:
             candidates = self._edge_candidates(edges, bounds, frame, debug)
-        if candidates:
-            debug["card_method"] = "reflective_edges" if reflective else "edge"
-        elif reflective and self.background.cfg["enabled"] and self.background.reference_lab is None:
-            candidates = self._reflective_candidates(frame, gray, bounds, debug)
-        if not candidates:
-            candidates = self._background_candidates(frame, bounds, debug)
+        if not use_reference:
+            if candidates:
+                debug["card_method"] = "reflective_edges" if reflective else "edge"
+            elif reflective and self.background.cfg["enabled"] and self.background.reference_lab is None:
+                candidates = self._reflective_candidates(frame, gray, bounds, debug)
+            if not candidates:
+                candidates = self._background_candidates(frame, bounds, debug)
         if candidates:
             # Reject two distinct card-sized objects, but tolerate duplicate edge contours.
             candidates.sort(key=lambda c: c[0], reverse=True)

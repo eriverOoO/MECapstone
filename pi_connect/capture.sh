@@ -5,7 +5,7 @@ exec 8<&0
 preview=${1:-raw}
 project=${2:-MECapstone/card_vision}
 case "$preview" in
-    vision|camera)
+    vision|camera|auto)
         case "$project" in
             /*) ;;
             '~/'*) project="$HOME/${project#\~/}" ;;
@@ -14,6 +14,11 @@ case "$preview" in
         if [ ! -f "$project/live_preview.py" ]; then
             printf 'Vision preview is missing: %s\n' "$project/live_preview.py" >&2
             exit 7
+        fi
+        if [ "$preview" = auto ]; then
+            # The motor server owns the Arduino; start it if needed. Auto mode stays OFF
+            # until the motor panel (or motorctl.py auto on) turns it on.
+            python3 "$project/motorctl.py" --ensure-server status >/dev/null || exit 8
         fi
         ;;
     raw) ;;
@@ -93,6 +98,8 @@ run_capture() {
 run_preview() {
     if [ "$preview" = camera ]; then
         set -- "$@" --without-vision
+    elif [ "$preview" = auto ]; then
+        set -- "$@" --motors
     fi
     run_capture python3 "$project/live_preview.py" "$@"
 }

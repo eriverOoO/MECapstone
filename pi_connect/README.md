@@ -3,7 +3,7 @@
 Windows에서 `Launch Pi Connect.cmd`를 더블클릭합니다. 이 PC에 있는 Python/Tkinter, Windows OpenSSH, FFmpeg의 `ffplay.exe`를 사용합니다. 별도 Python 패키지는 필요 없습니다.
 
 1. **Wi-Fi**, **USB 케이블**, **랜선** 중 연결 방식을 선택합니다. 선택지마다 주소와 계정 설정을 기억합니다.
-2. **SSH 터미널 열기**를 누르면 명령줄에 접속할 수 있습니다. **미리보기**에서 **영상 + 카드 판별**을 선택한 뒤 **카메라 보기**를 누르면 실시간 영상 창이 열립니다. 영상 위에 카드·칩 윤곽, 해당 프레임 판정, 연속 프레임으로 확정한 결과가 표시됩니다.
+2. **SSH 터미널 열기**를 누르면 명령줄에 접속할 수 있습니다. **미리보기**에서 **영상 + 카드 판별**을 선택한 뒤 **카메라 보기**를 누르면 실시간 영상 창이 열립니다. Pi가 영상에 가로·세로 기준 십자선, 청록색 카드 장축, 카드·칩 윤곽과 판별 결과를 표시합니다. `To H`와 `To V`는 판별된 카드 축에서 가까운 기준선까지의 보정 각도입니다. 집기 막대 각도를 설정하면 노란 기준선과 `To gripper`도 표시됩니다. [집기 막대 각도 설정](../card_vision/RIG_ALIGNMENT.md#시연-순서)
 3. 비밀번호 요청이 나오면 열린 터미널에 입력합니다. SSH 키 인증이 설정돼 있으면 OpenSSH가 그 설정을 사용합니다. 처음 연결하는 주소의 호스트 키 확인도 터미널에 표시됩니다.
 
 ## 연결 방식
@@ -21,11 +21,15 @@ Windows에서 `Launch Pi Connect.cmd`를 더블클릭합니다. 이 PC에 있는
 
 ## 카메라
 
-Pi에 최신 `card_vision` 폴더를 복사하고, Pi Connect에 해당 폴더의 경로를 입력하세요. 기본값 `MECapstone/card_vision`은 SSH 계정의 홈 기준입니다. Raspberry Pi OS에서 패키지가 필요한 경우 설치합니다.
+SSH로 Pi에 접속해 저장소를 내려받은 뒤, Pi Connect에서 `card_vision` 폴더 경로를 지정하세요. 기본값 `MECapstone/card_vision`은 SSH 계정의 홈 기준입니다. 아래 명령은 새 설치에 사용합니다. Windows에서는 영상과 판정 결과를 표시하고 Raspberry Pi에서 촬영, 판별, 오버레이를 처리합니다.
 
 ```bash
+cd ~
+git clone -b codex/pi-camera-alignment https://github.com/eriverOoO/MECapstone.git
 sudo apt install -y python3-picamera2 python3-opencv python3-numpy python3-yaml ffmpeg
 ```
+
+**영상 + 판별 + 모터 자동 모드**는 Pi의 모터 서버를 함께 시작하고, 비전 판정으로 모터를 움직일 수 있게 합니다. 자동 모드는 `Launch Motor Panel.cmd` 패널에서 켜고 끕니다. [모터 제어 안내](../arduino/README.md)
 
 **영상만 · 비교 측정**은 같은 Pi 캡처·인코딩 경로에서 판별만 건너뜁니다. **기본 카메라 스트림**은 Pi에 프로젝트를 복사하기 전에도 쓸 수 있는 기존 방식입니다. 리본 케이블 카메라에는 `rpicam-vid` 또는 `libcamera-vid`, USB 웹캠에는 Pi의 FFmpeg를 사용합니다. 영상은 SSH로 전송되며, 영상 창을 닫거나 앱에서 **카메라 닫기**를 눌러 종료할 수 있습니다.
 

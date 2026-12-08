@@ -13,6 +13,7 @@ import numpy as np
 from cardvision.config import load_config
 from cardvision.models import CardPose, Status
 from cardvision.vision.pipeline import VisionPipeline
+from cardvision.vision.geometry import order_quad
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = ROOT / "config_turntable.yaml"
@@ -29,6 +30,10 @@ def small_card(status):
 
 
 class TurntableReviewTests(unittest.TestCase):
+    def test_card_axis_uses_both_opposite_edges_under_perspective(self):
+        quad = order_quad([[40, 0], [120, 0], [160, 100], [0, 100]])
+        self.assertEqual(float(quad[1, 1] - quad[0, 1]), 0.)
+
     def test_small_card_front_tracks_input_side_without_stage_decision(self):
         config = load_config(PROFILE)
         image = small_card("CORRECT")
@@ -78,6 +83,72 @@ class TurntableReviewTests(unittest.TestCase):
         self.assertEqual(pipeline.process_image(stage)[1].card_pose, CardPose.UNKNOWN)
         stage[212:328, 388:572] = 192
         self.assertEqual(pipeline.process_image(stage)[1].card_pose, CardPose.BACK_HORIZONTAL)
+
+    def test_empty_reference_removes_stationary_tape_edges(self):
+        pipeline = VisionPipeline(load_config(PROFILE))
+        stage = np.full((540, 960, 3), 168, dtype=np.uint8)
+        cv2.circle(stage, (480, 270), 156, (140, 140, 140), 3)
+        placed = stage.copy()
+        placed[200:340, 368:592] = (50, 43, 33)
+        for image in (stage, placed):
+            film = image[:, 476:498]
+            image[:, 476:498] = cv2.addWeighted(film, .60, np.full_like(film, 240), .40, 0)
+        pipeline.set_background(stage)
+        self.assertFalse(pipeline.process_image(stage)[1].card_detected)
+        _, observation = pipeline.process_image(placed)
+        self.assertTrue(observation.card_detected)
+        self.assertEqual(observation.card_method, "background_reference")
+        angle = observation.card_axis_angle_deg
+        self.assertLess(min(angle, 180. - angle), 1.)
+
+    def test_empty_reference_tolerates_a_camera_exposure_change(self):
+        pipeline = VisionPipeline(load_config(PROFILE))
+        empty = np.full((540, 960, 3), 145, dtype=np.uint8)
+        cv2.circle(empty, (480, 270), 158, (110, 110, 110), 3)
+        cv2.line(empty, (443, 123), (486, 417), (185, 185, 185), 5)
+        pipeline.set_background(empty)
+        bright = cv2.add(empty, (27, 27, 27, 0))
+        self.assertFalse(pipeline.process_image(bright)[1].card_detected)
+        bright[205:335, 376:584] = 91
+        _, observation = pipeline.process_image(bright)
+        self.assertTrue(observation.card_detected)
+        self.assertEqual(observation.card_method, "background_reference")
+
+    def test_overexposed_card_can_have_a_legible_chip(self):
+        pipeline = VisionPipeline(load_config(PROFILE))
+        stage = np.full((540, 960, 3), 150, dtype=np.uint8)
+        stage[202:338, 372:588] = 255
+        _, blank = pipeline.process_image(stage)
+        self.assertEqual(blank.card_pose, CardPose.UNKNOWN)
+        self.assertEqual(blank.pose_reason, "low_image_quality")
+
+        cv2.rectangle(stage, (532, 263), (560, 284), (96, 177, 211), cv2.FILLED)
+        for x in (540, 551):
+            cv2.line(stage, (x, 265), (x, 282), (58, 85, 101), 1)
+        for y in (270, 277):
+            cv2.line(stage, (534, y), (558, y), (58, 85, 101), 1)
+        _, front = pipeline.process_image(stage)
+        self.assertGreater(front.debug["quality"]["clipped_fraction"], .90)
+        self.assertEqual(front.card_pose, CardPose.FRONT_RIGHT)
+        self.assertEqual(front.pose_reason, "chip_confirmed")
+
+    def test_edge_zone_candidate_is_neither_confirmed_front_nor_back(self):
+        stage = np.full((540, 960, 3), 135, dtype=np.uint8)
+        stage[202:338, 372:588] = 202
+        cv2.rectangle(stage, (408, 233), (436, 254), (96, 177, 211), cv2.FILLED)
+        for x in (416, 427):
+            cv2.line(stage, (x, 235), (x, 252), (58, 85, 101), 1)
+        for y in (240, 247):
+            cv2.line(stage, (410, y), (434, y), (58, 85, 101), 1)
+        config = load_config(PROFILE)
+        _, guarded = VisionPipeline(config).process_image(stage)
+        config["chip"].pop("confirmation_region")
+        _, before = VisionPipeline(config).process_image(stage)
+        self.assertEqual(before.card_pose, CardPose.FRONT_LEFT)
+        self.assertIsNotNone(guarded.chip_box)
+        self.assertEqual(guarded.chip_presence, "UNCERTAIN")
+        self.assertEqual(guarded.card_pose, CardPose.UNKNOWN)
+        self.assertEqual(guarded.pose_reason, "chip_position_unconfirmed")
 
     def test_missing_card_clears_stable_pose_and_resets_evidence(self):
         config = load_config(PROFILE)

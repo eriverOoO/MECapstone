@@ -11,7 +11,8 @@ def order_quad(points: np.ndarray) -> np.ndarray:
     center = points.mean(axis=0)
     points = points[np.argsort(np.arctan2(points[:, 1]-center[1], points[:, 0]-center[0]))]
     points = np.roll(points, -int(np.argmin(points.sum(axis=1))), axis=0)
-    if np.linalg.norm(points[1]-points[0]) < np.linalg.norm(points[2]-points[1]):
+    lengths = np.linalg.norm(np.roll(points, -1, axis=0) - points, axis=1)
+    if lengths[0] + lengths[2] < lengths[1] + lengths[3]:
         points = np.roll(points, -1, axis=0)
     return points
 
@@ -48,24 +49,27 @@ def classify(quad: np.ndarray, chip_center: tuple[float, float], cfg: dict) -> t
     return (Status.CORRECT, "chip_toward_inlet") if side > 0 else (Status.REVERSED, "chip_away_from_inlet")
 
 
-def classify_pose(quad: np.ndarray, chip_center, chip_presence: str, cfg: dict) -> CardPose:
-    """Classify tilt and chip polarity on the card's long axis in camera coordinates."""
+def classify_pose(quad: np.ndarray, chip_center, chip_presence: str, cfg: dict) -> tuple[CardPose, str]:
+    """Classify the long axis and chip polarity in the supplied coordinate system."""
     axis = ((quad[1] - quad[0]) + (quad[2] - quad[3])) / 2
     length = np.linalg.norm(axis)
     if length < 1e-6:
-        return CardPose.UNKNOWN
+        return CardPose.UNKNOWN, "degenerate_card"
     unit = axis / length
     dimension = int(np.argmax(np.abs(unit)))
     if abs(unit[dimension]) < np.cos(np.radians(cfg["max_axis_angle_deg"])):
-        return CardPose.UNKNOWN
+        return CardPose.UNKNOWN, "card_off_axis"
     if chip_presence == "NOT_DETECTED":
-        return CardPose.BACK_HORIZONTAL if dimension == 0 else CardPose.BACK_VERTICAL
+        pose = CardPose.BACK_HORIZONTAL if dimension == 0 else CardPose.BACK_VERTICAL
+        return pose, "no_chip_candidate"
     if chip_presence != "PRESENT" or chip_center is None:
-        return CardPose.UNKNOWN
+        return CardPose.UNKNOWN, "chip_unconfirmed"
     polarity = float(np.dot(np.asarray(chip_center) - quad.mean(axis=0), unit)) / (length / 2)
     if abs(polarity) < cfg["center_dead_zone"]:
-        return CardPose.UNKNOWN
+        return CardPose.UNKNOWN, "chip_near_center"
     towards_positive = polarity * unit[dimension] > 0
     if dimension == 0:
-        return CardPose.FRONT_RIGHT if towards_positive else CardPose.FRONT_LEFT
-    return CardPose.FRONT_DOWN if towards_positive else CardPose.FRONT_UP
+        pose = CardPose.FRONT_RIGHT if towards_positive else CardPose.FRONT_LEFT
+    else:
+        pose = CardPose.FRONT_DOWN if towards_positive else CardPose.FRONT_UP
+    return pose, "chip_confirmed"
