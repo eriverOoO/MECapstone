@@ -47,6 +47,8 @@ def load_config(path: str | Path = DEFAULT_PATH) -> dict:
         if recognition["chip_uncertain_threshold"]>recognition["chip_threshold"] or recognition["ambiguity_margin"]<0:
             raise ValueError("Invalid recognition uncertainty thresholds")
     for section, key, default in (("card", "reflective_stage", False),
+                                  ("card", "contour_recovery", False),
+                                  ("chip", "contact_verification", False),
                                   ("orientation", "report_pose", False),
                                   ("orientation", "stage_calibrated", True)):
         if not isinstance(cfg[section].setdefault(key, default), bool):
@@ -58,6 +60,9 @@ def load_config(path: str | Path = DEFAULT_PATH) -> dict:
                   cfg["output"]["failure_interval_frames"]):
         if not isinstance(value, int) or isinstance(value, bool) or value < 1:
             raise ValueError("Sizes and frame counts must be positive integers")
+    hold = cfg["stability"].setdefault("hold_frames", 0)
+    if not isinstance(hold, int) or isinstance(hold, bool) or hold < 0:
+        raise ValueError("stability.hold_frames must be a nonnegative integer")
     for key in ("max_flips", "max_rotations"):
         if not isinstance(cfg["control"][key], int) or cfg["control"][key] < 0:
             raise ValueError(f"control.{key} must be a nonnegative integer")

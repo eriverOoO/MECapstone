@@ -21,7 +21,8 @@ class VisionPipeline:
         if recognition.get("enabled",False):
             from .acrylic_recognizer import AcrylicRecognizer
             self.recognizer=AcrylicRecognizer(cfg)
-        self.pose_stabilizer = (Stabilizer(cfg["stability"]["frames"], CardPose.UNKNOWN)
+        self.pose_stabilizer = (Stabilizer(cfg["stability"]["frames"], CardPose.UNKNOWN,
+                                           cfg["stability"].get("hold_frames", 0))
                                 if cfg["orientation"].get("report_pose") and self.recognizer is None else None)
         path=cfg["card"].get("background",{}).get("reference_image")
         if path and cfg["card"].get("background",{}).get("enabled",True):
@@ -68,10 +69,15 @@ class VisionPipeline:
         """Analyze one independent image; motion/stability are not measurable here."""
         return self.process(frame, 0, 0.0, still_image=True)
 
-    def process(self, frame: np.ndarray, index: int, timestamp: float, *, still_image: bool = False) -> tuple[np.ndarray, Observation]:
+    def process(self, frame: np.ndarray, index: int, timestamp: float, *, still_image: bool = False,
+                prepared_from: tuple[int, int] | None = None) -> tuple[np.ndarray, Observation]:
+        """prepared_from=(height, width) of the camera frame: `frame` already went through prepare()."""
         started = time.perf_counter()
-        source_shape=frame.shape[:2]
-        frame = self.prepare(frame)
+        if prepared_from is None:
+            source_shape=frame.shape[:2]
+            frame = self.prepare(frame)
+        else:
+            source_shape=tuple(prepared_from)
         obs = Observation(index, timestamp)
         if self.recognizer is not None:
             self.recognizer.process(frame,obs)
@@ -104,8 +110,10 @@ class VisionPipeline:
             brightness = float(card_gray.mean())
             clipped = float(np.mean((card_gray < 8) | (card_gray > 248)))
             pose_exposure = None
+            contact_detail_visible = False
             position_unconfirmed = False
-            candidates, debug = self.chip.detect(result.normalized)
+            candidates, debug = self.chip.detect(result.normalized,
+                                                 weak_outline=obs.card_method == "background_reference_recovery")
             obs.debug.update(debug)
             ch,cw=result.normalized.shape[:2]
             for x1,y1,x2,y2 in expected_regions(self.cfg["chip"]):
@@ -145,6 +153,14 @@ class VisionPipeline:
                 blur = max(blur, float(cv2.Laplacian(patch, cv2.CV_64F).var()))
                 if self.pose_stabilizer is not None:
                     pose_exposure = (float(patch.mean()), float(np.mean((patch < 8) | (patch > 248))))
+                    if (self.cfg["chip"].get("contact_verification", False)
+                            and best.method == "learned_hog"):
+                        usable = ((patch >= 8) & (patch <= 248)).astype(np.uint8)
+                        interior = cv2.erode(usable, np.ones((3, 3), np.uint8)).astype(bool)
+                        if np.mean(interior) >= .50:
+                            unclipped_edges = cv2.Laplacian(patch, cv2.CV_64F)[interior]
+                            contact_detail_visible = (np.var(unclipped_edges) >= q["min_blur_variance"]
+                                                      and np.std(patch[interior]) >= 6.)
             elif self.pose_stabilizer is not None and not candidates and blur < q["min_blur_variance"]:
                 # A uniform back can be sharp at its outline even with no interior detail.
                 outline = np.zeros_like(gray)
@@ -167,7 +183,7 @@ class VisionPipeline:
                 contact_brightness, contact_clipped = pose_exposure
                 pose_quality_ok = (blur >= q["min_blur_variance"]
                                    and q["min_brightness"] < contact_brightness < q["max_brightness"]
-                                   and contact_clipped <= q["max_clipped_fraction"])
+                                   and contact_clipped <= q["max_clipped_fraction"]) or contact_detail_visible
                 obs.debug["quality"].update(contact_brightness=contact_brightness,
                                             contact_clipped_fraction=contact_clipped)
             if pose_quality_ok:
@@ -247,5 +263,6 @@ class VisionPipeline:
                 obs.card_pose, obs.pose_reason = classify_pose(quad, chip, obs.chip_presence, self.cfg["orientation"])
             if not still_image:
                 obs.stable_card_pose = self.pose_stabilizer.update(obs.card_pose)
+                obs.pose_held = self.pose_stabilizer.holding
         obs.processing_ms=(time.perf_counter()-started)*1000
         return frame, obs

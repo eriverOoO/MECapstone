@@ -32,7 +32,7 @@ MIRRORS = {"up_down": {"FRONT_UP": "FRONT_DOWN", "FRONT_DOWN": "FRONT_UP"},
 DEFAULTS = {"limit_factor": 1.4, "stop_lead_deg": 4.0, "max_frame_step_deg": 45.0,
             "max_tracking_gap_seconds": 0.6, "arm_seconds": 0.35, "settle_seconds": 0.6,
             "pose_timeout_seconds": 10.0, "max_moves": 12, "card_gone_frames": 10,
-            "card_present_frames": 5, "done_margin_seconds": 3.0}
+            "card_hold_frames": 8, "card_present_frames": 5, "done_margin_seconds": 3.0}
 
 
 class Motors(Protocol):
@@ -248,8 +248,11 @@ class AutoController:
             self.absent_frames, self.present_frames = 0, self.present_frames + 1
             self.last_angle = axis_angle_deg
         else:
-            self.last_angle = None
-            self.absent_frames, self.present_frames = self.absent_frames + 1, 0
+            # A card on the stage cannot vanish between two frames: a short run of missed
+            # detections keeps the last angle and the presence count (card_hold_frames).
+            self.absent_frames += 1
+            if self.absent_frames > self.cfg["card_hold_frames"]:
+                self.last_angle, self.present_frames = None, 0
         if not self.enabled:
             return
         if self.state == "MOVING":

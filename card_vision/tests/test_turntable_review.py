@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 import cv2
 import numpy as np
@@ -114,6 +115,32 @@ class TurntableReviewTests(unittest.TestCase):
         self.assertTrue(observation.card_detected)
         self.assertEqual(observation.card_method, "background_reference")
 
+    def test_reference_recovers_a_faint_card_without_detecting_the_empty_stage(self):
+        config = load_config(PROFILE)
+        stage = np.full((540, 960, 3), 145, dtype=np.uint8)
+        card = stage.copy()
+        card[205:335, 376:584] = 158
+        pipeline = VisionPipeline(config)
+        pipeline.set_background(stage)
+        self.assertFalse(pipeline.process_image(stage)[1].card_detected)
+        found = pipeline.process_image(card)[1]
+        self.assertEqual(found.card_method, "background_reference_recovery")
+        self.assertLess(min(found.card_axis_angle_deg, 180 - found.card_axis_angle_deg), 1.)
+
+    def test_ambiguous_model_contacts_do_not_confirm_the_back(self):
+        pipeline = VisionPipeline(load_config(PROFILE))
+        model = Mock(threshold=1.15)
+        model.detect.return_value = [((50, 98, 42, 34), 1.31), ((290, 98, 42, 34), 1.29)]
+        model.patch_score.return_value = -1.
+        pipeline.chip.learned = model
+        pipeline.cfg["quality"]["min_blur_variance"] = 0.
+        stage = np.full((540, 960, 3), 168, dtype=np.uint8)
+        stage[212:328, 388:572] = 192
+        found = pipeline.process_image(stage)[1]
+        self.assertTrue(found.card_detected)
+        self.assertEqual(found.chip_presence, "UNCERTAIN")
+        self.assertEqual(found.card_pose, CardPose.UNKNOWN)
+
     def test_overexposed_card_can_have_a_legible_chip(self):
         pipeline = VisionPipeline(load_config(PROFILE))
         stage = np.full((540, 960, 3), 150, dtype=np.uint8)
@@ -152,6 +179,7 @@ class TurntableReviewTests(unittest.TestCase):
 
     def test_missing_card_clears_stable_pose_and_resets_evidence(self):
         config = load_config(PROFILE)
+        config["stability"]["hold_frames"] = 0  # without gap bridging, one miss clears
         pipeline = VisionPipeline(config)
         image = small_card("CORRECT")
         frames = config["stability"]["frames"]
@@ -162,6 +190,25 @@ class TurntableReviewTests(unittest.TestCase):
         self.assertEqual(pipeline.process(no_card, frames + 1, frames + 1)[1].stable_card_pose, CardPose.UNKNOWN)
         for index in range(frames + 2, frames * 2 + 1):
             self.assertEqual(pipeline.process(image, index, index)[1].stable_card_pose, CardPose.UNKNOWN)
+
+    def test_short_detection_gap_keeps_the_pose_but_a_long_one_clears_it(self):
+        config = load_config(PROFILE)
+        hold = config["stability"]["hold_frames"]
+        self.assertGreater(hold, 0)
+        pipeline = VisionPipeline(config)
+        image, no_card = small_card("CORRECT"), small_card("NO_CARD")
+        frames = config["stability"]["frames"]
+        index = 0
+        for index in range(frames + 1):
+            observation = pipeline.process(image, index, index)[1]
+        self.assertEqual(observation.stable_card_pose, CardPose.FRONT_RIGHT)
+        for index in range(index + 1, index + 1 + hold):  # dropped detections: the card did not vanish
+            observation = pipeline.process(no_card, index, index)[1]
+            self.assertEqual((observation.stable_card_pose, observation.pose_held), (CardPose.FRONT_RIGHT, True))
+        observation = pipeline.process(no_card, index + 1, index + 1)[1]  # longer than a dropped detection
+        self.assertEqual((observation.stable_card_pose, observation.pose_held), (CardPose.UNKNOWN, False))
+        observation = pipeline.process(image, index + 2, index + 2)[1]
+        self.assertEqual(observation.stable_card_pose, CardPose.UNKNOWN)  # needs fresh evidence again
 
     def test_headless_review_video_emits_no_control_commands(self):
         with tempfile.TemporaryDirectory() as directory:
