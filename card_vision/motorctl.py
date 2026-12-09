@@ -24,8 +24,8 @@ import tempfile
 import threading
 import time
 
-from cardvision.motors import (DEFAULT_CONFIG, CommandError, MotorClient, load_motor_config,
-                               parse_text_command, split_address)
+from cardvision.motors import (DEFAULT_CONFIG, CommandError, MotorClient, check_server_kind,  # noqa: F401
+                               connect_verified, load_motor_config, parse_text_command)
 
 HERE = Path(__file__).resolve().parent
 
@@ -34,18 +34,12 @@ def server_address(args) -> str:
     return args.server or load_motor_config(args.config)["listen"]
 
 
-def check_server_kind(link: str, fake: bool, address: str) -> None:
-    """Refuse to drive a real board while the operator believes this is a simulation (or vice versa)."""
-    simulated = link == "simulation"
-    if fake and not simulated:
-        raise OSError(f"a motor server driving real hardware ({link}) is already running on {address}; "
-                      "stop it before starting a simulation")
-    if not fake and simulated:
-        raise OSError(f"a simulated motor server is already running on {address}; "
-                      "stop it before connecting the real Arduino")
-
-
 def ensure_server(args, address: str) -> None:
+    """Make sure a motor server of the requested kind (args.fake) answers on address.
+    Every server that answers is checked, also while waiting for the one started here: a real
+    server started at the same moment may take the port first. Callers check again on the
+    connection they then use (MotorClient(expect_fake=...) / connect_verified)."""
+    fake = bool(getattr(args, "fake", False))
     try:
         client = MotorClient(address, timeout=1.0)
     except OSError:
@@ -55,7 +49,7 @@ def ensure_server(args, address: str) -> None:
             status = client.request({"cmd": "status"})
         finally:
             client.close()
-        check_server_kind(str(status.get("link", "")), bool(getattr(args, "fake", False)), address)
+        check_server_kind(str(status.get("link", "")), fake, address)
         return
     log_path = Path(tempfile.gettempdir()) / "mecapstone-motor-server.log"
     command = [sys.executable, str(HERE / "motor_server.py"), "--config", str(args.config), "--listen", address]
@@ -70,15 +64,22 @@ def ensure_server(args, address: str) -> None:
         if process.poll() is not None:
             raise OSError(f"motor_server exited: {log_path.read_text(encoding='utf-8', errors='replace').strip()}")
         try:
-            MotorClient(address, timeout=1.0).close()
-            return
+            client = MotorClient(address, timeout=1.0)
         except OSError:
             time.sleep(0.2)
+            continue
+        try:
+            status = client.request({"cmd": "status"})
+        finally:
+            client.close()
+        check_server_kind(str(status.get("link", "")), fake, address)  # whoever answered must match
+        return
     raise OSError(f"motor_server did not start; see {log_path}")
 
 
-def shell(address: str) -> int:
-    sock = socket.create_connection(split_address(address))
+def shell(address: str, expect_fake: bool | None = None) -> int:
+    sock, early, partial = connect_verified(address, expect_fake)
+    sock.settimeout(None)
     out_lock = threading.Lock()
 
     def emit(message: dict) -> None:
@@ -106,8 +107,12 @@ def shell(address: str) -> int:
             pass
 
     emit({"event": "connected", "server": address})
+    with out_lock:
+        for line in early:
+            sys.stdout.write(line + "\n")
+        sys.stdout.flush()
     threading.Thread(target=forward_stdin, daemon=True).start()
-    buffer = ""
+    buffer = partial
     with sock:
         while True:
             try:
@@ -127,9 +132,9 @@ def shell(address: str) -> int:
     return 0
 
 
-def one_shot(address: str, words: list[str], wait: bool) -> int:
+def one_shot(address: str, words: list[str], wait: bool, expect_fake: bool | None = None) -> int:
     message = parse_text_command(" ".join(words))
-    client = MotorClient(address)
+    client = MotorClient(address, expect_fake=expect_fake)
     try:
         reply = client.request(message)
         print(json.dumps(reply), flush=True)
@@ -168,7 +173,7 @@ def main(argv=None) -> int:
     parser.add_argument("--server", help="HOST:PORT (default from motors.json)")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--ensure-server", action="store_true")
-    parser.add_argument("--fake", action="store_true", help="with --ensure-server: simulated Arduino")
+    parser.add_argument("--fake", action="store_true", help="require a simulated Arduino; start one with --ensure-server")
     parser.add_argument("--serial", default="auto", help="with --ensure-server: serial port")
     parser.add_argument("--no-wait", action="store_true", help="do not wait for DONE after a turn")
     args = parser.parse_args(argv)
@@ -176,11 +181,13 @@ def main(argv=None) -> int:
         parser.error("give a command or --shell")
     try:
         address = server_address(args)
+        expect_fake = True if args.fake else None
         if args.ensure_server:
             ensure_server(args, address)
+            expect_fake = args.fake  # the operator chose a kind: hold every connection to it
         if args.shell:
-            return shell(address)
-        return one_shot(address, args.words, not args.no_wait)
+            return shell(address, expect_fake)
+        return one_shot(address, args.words, not args.no_wait, expect_fake)
     except CommandError as error:
         print(f"motorctl: {error}", file=sys.stderr)
         return 2

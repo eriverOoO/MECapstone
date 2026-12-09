@@ -26,7 +26,8 @@ def simulated_camera(device: FakeArduino, address: str, table: str, index: int, 
     (modulo 180, 0.5 deg noise, a frame late) and stops camera-stopped turns."""
     from cardvision.auto import DEFAULTS, ManualVisionTurns, ServerMotors
 
-    motors = ServerMotors(address, retry_seconds=0.5, vision_motors=[table], vision_name="simulated camera")
+    motors = ServerMotors(address, retry_seconds=0.5, vision_motors=[table], vision_name="simulated camera",
+                          expect_fake=True)
     manual = ManualVisionTurns(dict(DEFAULTS), motors)
     seen, rng = 20.0, random.Random(1)
     while not stop.wait(1 / fps):

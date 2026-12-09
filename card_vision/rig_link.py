@@ -37,7 +37,8 @@ import numpy as np
 
 from cardvision.auto import AutoController, ManualVisionTurns, ServerMotors
 from cardvision.config import load_config
-from cardvision.motors import DEFAULT_CONFIG, CommandError, load_motor_config, parse_text_command, split_address
+from cardvision.motors import (DEFAULT_CONFIG, CommandError, connect_verified, load_motor_config,
+                               parse_text_command)
 from cardvision.vision.pipeline import VisionPipeline
 from live_preview import POSE_HINTS, PreviewWriter
 
@@ -264,19 +265,21 @@ class MotorBridge:
         args = argparse.Namespace(config=DEFAULT_CONFIG, fake=self.fake, serial=self.serial, server=None)
         try:
             motorctl.ensure_server(args, self.address)
-            sock = socket.create_connection(split_address(self.address), timeout=3)
+            # checked again on the connection that carries the console's commands
+            sock, early, partial = connect_verified(self.address, self.fake)
         except OSError as error:
             report("@S", {"arduino": {"ok": False, "error": str(error).strip()[-300:]}})
             return False
         sock.settimeout(None)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock = sock
-        threading.Thread(target=self._read, args=(sock,), daemon=True).start()
+        for line in early:
+            report("@M", line)
+        threading.Thread(target=self._read, args=(sock, partial), daemon=True).start()
         report("@M", {"event": "connected", "server": self.address})
         return True
 
-    def _read(self, sock) -> None:
-        buffer = ""
+    def _read(self, sock, buffer: str = "") -> None:
         while True:
             try:
                 data = sock.recv(65536)
@@ -510,7 +513,8 @@ def run(args) -> int:
                 motors.report({"id": event.get("id"), "motor": event["motor"], "target_deg": event["target_deg"],
                                "rotated_deg": event["rotated_deg"], "stop_reason": event["stop_reason"],
                                "source": "auto"})
-        motors = ServerMotors(bridge.address, vision_motors=[config["auto"]["table_motor"]])
+        motors = ServerMotors(bridge.address, vision_motors=[config["auto"]["table_motor"]],
+                              expect_fake=args.fake)
         controller = AutoController(config["auto"], motors, pipeline.reset, log_event)
         manual = ManualVisionTurns(controller.cfg, motors, log_event)
 
@@ -538,7 +542,10 @@ def run(args) -> int:
                     if kind == "auto":
                         controller.set_enabled(bool(event.get("on")), time.monotonic())
                     elif kind in ("connected", "lost"):
-                        report("@E", {"kind": f"motor_server_{kind}"})
+                        detail = {"kind": f"motor_server_{kind}"}
+                        if event.get("reason"):
+                            detail["reason"] = event["reason"]
+                        report("@E", detail)
                     else:
                         controller.handle_event(event, time.monotonic())
                         manual.handle_event(event, time.monotonic())

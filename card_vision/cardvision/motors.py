@@ -896,16 +896,71 @@ class CommandServer:
 
 
 # ----- client ------------------------------------------------------------------------
-class MotorClient:
-    """Blocking request/reply plus buffered events, for motorctl.py and live_preview.py."""
+def check_server_kind(link: str, fake: bool, address: str) -> None:
+    """Refuse a motor server of the other kind: a simulation must never drive the real board,
+    and a real session must never silently run on a simulation."""
+    simulated = link == "simulation"
+    if fake and not simulated:
+        raise OSError(f"the motor server on {address} drives real hardware ({link}), not a simulation; "
+                      "stop it before starting a simulation")
+    if not fake and simulated:
+        raise OSError(f"the motor server on {address} is a simulation; "
+                      "stop it before connecting the real Arduino")
 
-    def __init__(self, address: str = "127.0.0.1:8765", timeout: float = 3.0):
+
+def connect_verified(address: str, fake: bool | None, timeout: float = 3.0) -> tuple[socket.socket, list[str], str]:
+    """A raw connection whose server kind was checked on this very connection (a check over a
+    separate connection could meet a different server that took the port in between).
+    Returns the socket, lines that arrived before the status reply, and a partial line."""
+    sock = socket.create_connection(split_address(address), timeout=timeout)
+    if fake is None:
+        return sock, [], ""
+    try:
+        sock.sendall(b'{"cmd": "status", "req": "verify"}\n')
+        buffer, early = "", []
+        deadline = time.monotonic() + timeout
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"no status reply from the motor server on {address}")
+            data = sock.recv(65536)
+            if not data:
+                raise ConnectionError(f"the motor server on {address} closed the connection")
+            buffer += data.decode("utf-8", errors="replace")
+            *lines, buffer = buffer.split("\n")
+            for index, line in enumerate(lines):
+                try:
+                    message = json.loads(line) if line.strip() else None
+                except ValueError:
+                    message = None
+                if isinstance(message, dict) and message.get("reply") and message.get("req") == "verify":
+                    check_server_kind(str(message.get("link", "")), fake, address)
+                    rest = [l for l in lines[index + 1:] if l.strip()]
+                    return sock, early + rest, buffer
+                if line.strip():
+                    early.append(line)
+    except BaseException:
+        sock.close()
+        raise
+
+
+class MotorClient:
+    """Blocking request/reply plus buffered events, for motorctl.py and live_preview.py.
+    expect_fake=True/False checks the server kind on this connection before it is used."""
+
+    def __init__(self, address: str = "127.0.0.1:8765", timeout: float = 3.0, expect_fake: bool | None = None):
         self.sock = socket.create_connection(split_address(address), timeout=timeout)
         self.sock.setblocking(False)
         self.timeout = timeout
         self.buffer = ""
         self.pending_events: deque[dict] = deque()
         self.req = 0
+        if expect_fake is not None:
+            try:
+                status = self.request({"cmd": "status"})
+                check_server_kind(str(status.get("link", "")), expect_fake, address)
+            except BaseException:
+                self.sock.close()
+                raise
 
     def _read(self, wait: float) -> list[dict]:
         selector = selectors.DefaultSelector()

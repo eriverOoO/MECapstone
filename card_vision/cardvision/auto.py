@@ -574,7 +574,8 @@ class ServerMotors:
     """
 
     def __init__(self, address: str, retry_seconds: float = 2.0, connect: Callable | None = None,
-                 vision_motors: tuple[str, ...] | list[str] = (), vision_name: str = "camera"):
+                 vision_motors: tuple[str, ...] | list[str] = (), vision_name: str = "camera",
+                 expect_fake: bool | None = None):
         from .motors import MotorClient
         self.address, self.retry_seconds = address, retry_seconds
         self.vision_motors = list(vision_motors)  # offered to the server for camera-stopped turns
@@ -584,6 +585,9 @@ class ServerMotors:
         self.next_try = 0.0
         self.attempt = None  # background connection attempt: thread and its result
         self.last_watch = 0.0
+        self.expect_fake = expect_fake  # True/False: refuse a server of the other kind on (re)connect
+        self.refused: str | None = None
+        self.refusal_reported: str | None = None
 
 
     def _drop(self, now: float) -> None:
@@ -612,6 +616,9 @@ class ServerMotors:
             self.attempt = None
             if "client" not in result:
                 self.next_try = now + self.retry_seconds
+                if self.refused is not None and self.refused != self.refusal_reported:
+                    self.refusal_reported = self.refused  # say why once; keep refusing on every retry
+                    return [{"event": "lost", "reason": self.refused}]
                 return []
             self.client = result["client"]
             return [{"event": "connected"}, {"event": "auto", "on": bool(result["status"].get("auto"))}]
@@ -625,6 +632,14 @@ class ServerMotors:
         try:
             client = self.connect(self.address)
             result["status"] = client.request({"cmd": "status"})
+            if self.expect_fake is not None:
+                from .motors import check_server_kind
+                try:
+                    check_server_kind(str(result["status"].get("link", "")), self.expect_fake, self.address)
+                except OSError as error:
+                    self.refused = str(error)
+                    client.close()
+                    return
             if self.vision_motors:
                 reply = client.request({"cmd": "vision", "on": True, "motors": self.vision_motors,
                                         "name": self.vision_name})

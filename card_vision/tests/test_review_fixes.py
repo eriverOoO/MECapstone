@@ -1,17 +1,21 @@
 """Fixes from the code review: simulation/real server mix-up and the rig_link video channel."""
+import argparse
 import io
 import os
 import socket
 import struct
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import motorctl
 import rig_link
+from cardvision.auto import ServerMotors
 from cardvision.config import load_config
+from cardvision.motors import CommandServer, FakeArduino, MotorBus, MotorClient, connect_verified, load_motor_config
 from cardvision.vision.pipeline import POSE_CHANGED_REASONS
 from rig_link import Channel
 
@@ -30,6 +34,89 @@ class ServerKindTests(unittest.TestCase):
     def test_matching_kinds_pass(self):
         motorctl.check_server_kind("simulation", True, "x")
         motorctl.check_server_kind("serial COM5", False, "x")
+
+
+class RealLinkArduino(FakeArduino):
+    """A fake board that reports itself like a real serial link (to stand in for real hardware)."""
+
+    def describe(self) -> str:
+        return "serial /dev/ttyACM0"
+
+
+class ServerKindRaceTests(unittest.TestCase):
+    """A simulation must never end up talking to a server that drives the real board, also when
+    that server comes up at the same moment as the simulation's own."""
+
+    def setUp(self):
+        self.server = CommandServer(MotorBus(RealLinkArduino(3), load_motor_config()), "127.0.0.1", 0)
+        self.running = True
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+        self.address = f"127.0.0.1:{self.server.port}"
+
+    def serve(self):
+        while self.running:
+            self.server.poll(0.005)
+
+    def tearDown(self):
+        self.running = False
+        self.thread.join(2)
+        self.server.close()
+
+    def test_real_server_that_wins_the_startup_race_is_refused(self):
+        # The port is free when ensure_server looks, so it starts its own simulated server; the
+        # real one takes the port first and answers the startup poll.
+        real_client = motorctl.MotorClient
+        calls = {"n": 0}
+
+        def client(address, timeout=3.0, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise ConnectionRefusedError("nothing listening yet")
+            return real_client(self.address, timeout, **kwargs)
+
+        started = Mock()
+        started.poll.return_value = None
+        args = argparse.Namespace(fake=True, serial="auto", config=motorctl.DEFAULT_CONFIG)
+        with patch.object(motorctl, "MotorClient", client), \
+                patch.object(motorctl.subprocess, "Popen", return_value=started):
+            with self.assertRaisesRegex(OSError, "real hardware"):
+                motorctl.ensure_server(args, self.address)
+
+    def test_connections_check_the_server_they_actually_reached(self):
+        with self.assertRaisesRegex(OSError, "real hardware"):
+            connect_verified(self.address, True)
+        with self.assertRaisesRegex(OSError, "real hardware"):
+            MotorClient(self.address, expect_fake=True)
+        sock, early, partial = connect_verified(self.address, False)  # the right kind is fine
+        sock.close()
+        MotorClient(self.address, expect_fake=False).close()
+
+    def test_fake_cli_checks_existing_server_without_ensure_server(self):
+        for command in (["--shell"], ["turn", "table", "90", "+"]):
+            with (self.subTest(command=command), patch("sys.stdin", io.StringIO()),
+                  patch("sys.stderr", new_callable=io.StringIO) as errors):
+                self.assertEqual(motorctl.main(["--fake", "--server", self.address, *command]), 1)
+                self.assertIn("real hardware", errors.getvalue())
+
+    def test_auto_reconnect_refuses_the_other_kind(self):
+        motors = ServerMotors(self.address, retry_seconds=0.05, vision_motors=["table"], expect_fake=True)
+        events, deadline = [], time.monotonic() + 3
+        while time.monotonic() < deadline and not events:
+            events = motors.events(time.monotonic())
+            time.sleep(0.01)
+        self.assertEqual(events[0]["event"], "lost")
+        self.assertIn("real hardware", events[0]["reason"])
+        self.assertIsNone(motors.client)  # nothing can be sent through it
+
+    def test_rig_link_bridge_refuses_a_real_server_in_simulation(self):
+        reports = []
+        bridge = rig_link.MotorBridge("auto", fake=True)
+        bridge.address = self.address
+        with patch.object(rig_link, "report", lambda prefix, message: reports.append((prefix, message))):
+            self.assertFalse(bridge.start())
+        self.assertIsNone(bridge.sock)
+        self.assertTrue(any(prefix == "@S" and "real hardware" in str(message) for prefix, message in reports))
 
 
 class ChannelTests(unittest.TestCase):
