@@ -43,7 +43,7 @@ sudo apt install -y python3-picamera2 python3-opencv python3-numpy python3-yaml 
 
 | 방식 | 주소 설정 |
 |---|---|
-| Wi-Fi | Pi의 IP 또는 `.local` 호스트 이름을 입력합니다. 초기값 `raspberrypi.local`은 Pi의 호스트 이름이 `raspberrypi`일 때 사용합니다. |
+| Wi-Fi | Pi의 IP 또는 `.local` 호스트 이름을 입력합니다. 초기값은 리그 Pi의 `Raspberry5.local`입니다(같은 핫스팟에 있을 때). |
 | USB 케이블 | 데이터 전송 케이블과 Pi의 USB Gadget 설정이 필요합니다. Pi 4/5는 보드의 USB-C 포트를 사용합니다. Windows에서 Raspberry Pi USB 네트워크 어댑터가 보이면 초기 주소 `10.12.194.1`을 시도합니다. 인터넷 연결 공유(ICS) 또는 별도 IP 설정을 쓰는 경우 Pi의 USB 쪽 IP나 호스트 이름을 입력합니다. |
 | 랜선 | Pi의 유선 IP를 입력합니다. 공유기 없이 PC와 직접 연결할 때는 두 장치에 같은 서브넷의 IP가 할당돼 있어야 합니다. |
 

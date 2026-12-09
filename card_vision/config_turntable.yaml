@@ -5,6 +5,7 @@ input:
   max_dimension: 960
   rotation: 0                  # clockwise: 0, 90, 180, 270
   mirror: false
+  lens_position: null         # Pi camera focus, dioptres; null = focus once at start, then hold
   stage_homography: null       # tilted camera -> top-down view; set by tools/calibrate_stage.py
   stride: 1
 card:
@@ -12,11 +13,13 @@ card:
   roi_padding_fraction: 0.10    # extra margin per side; not a card-edge constraint
   reflective_stage: true
   contour_recovery: true        # recover faint outlines in color or against the empty-stage reference
-  min_area_fraction: 0.020
-  max_area_fraction: 0.115      # exclude the turntable/hopper perimeter
+  min_area_fraction: 0.060      # a whole card is ~0.08 of the 960x540 rig view; smaller = a card piece (e.g. half under a guide)
+  max_area_fraction: 0.110      # exclude the turntable/hopper perimeter
   aspect_ratio: 1.586
   aspect_tolerance: 0.20
-  normalized_width: 384
+  normalized_width: 640        # enough pixels on the chip to see its contact seams
+  edge_approximation: 0.06      # corner fit tolerance: card edges on the gridded turntable are ragged
+  max_corner_deviation_deg: 6   # whole cards have square corners; a card cut by a guide does not
   min_score: 0.60
   background:
     enabled: true                # fallback only when edge-based card detection fails
@@ -31,7 +34,7 @@ chip:
   hsv_lower: [6, 13, 40]
   hsv_upper: [42, 255, 255]
   min_area_fraction: 0.008
-  max_area_fraction: 0.033
+  max_area_fraction: 0.050      # a real KB card chip measured 0.036 of the card
   min_score: 0.60
   ambiguity_margin: 0.10
   contact_edge_thresholds: [10, 25] # contact seams on low-contrast camera frames
@@ -73,24 +76,25 @@ auto:                          # live_preview.py --motors: vision auto mode (mot
   arm_motor: align             # positional servo: holds the card during a flip (firmware interlock)
   hold_position: hold          # motors.json align.positions
   release_position: home
-  target_pose: FRONT_DOWN      # ASSUMED: chip toward image bottom is "correct". Confirm on the rig.
-  table_moves:                 # pose -> table turn; dir 1 = motors.json "forward"
-    FRONT_RIGHT: {deg: 90, dir: 1}
-    FRONT_LEFT: {deg: 90, dir: -1}
-    FRONT_UP: {deg: 180, dir: 1}
-  flip: {deg: 180, dir: 1, return_dir: -1}   # back card: hold, flip to see the chip, flip back, release
-  flip_mirror: up_down         # ASSUMED: image direction the flip mirrors (up_down or left_right)
+  target_pose: FRONT_LEFT      # card horizontal, chip toward image LEFT (as the console shows it): the exit direction
+  table_align:                 # camera-stopped table turns: keep turning until the card axis is on target
+    cw_dir: 1                  # ASSUMED: motors.json dir for "clockwise" (= lowers the shown angle); only picks the short way
+    tolerance_deg: 5           # done when the axis is within +-5 deg of 0 (front) or 90 (back, before the flip)
+    stop_window_deg: 6         # send STOP this close (small corrections: half way): latency + ramp-down carry it further (tune on the rig)
+    max_turn_deg: 360          # hard time limit of one turn (ms_per_rev); then look again
+  flip: {deg: 180, dir: 1, return_dir: -1}  # back card vertical: hold, flip +180, plate back -180, release, turn like a front card
+  flip_limit_factor: 1.5       # each flip stops at its end switch (pin 24 flipped, 22 flat); time cap = 180 deg time x this
   pre_steps:                   # step 2 align, once per card: arm down and up (old ALIGN_CARD)
     - {motor: align, pos: hold}
     - {motor: align, pos: home}
-  limit_factor: 1.4            # vision table turns: hard time limit = nominal x factor
+  limit_factor: 1.4            # manual camera-stopped turns: hard time limit = nominal x factor
   stop_lead_deg: 4.0           # STOP this early for camera/vision latency and the 250 ms ramp-down
   max_frame_step_deg: 45       # ignore per-frame angle jumps larger than this (misdetection)
   max_tracking_gap_seconds: 0.6  # longer without a card angle -> stop at the nominal time
   arm_seconds: 0.35            # firmware NEUTRAL_MS before a motor starts
   settle_seconds: 0.6          # frames read before DONE + this are not used for decisions
   pose_timeout_seconds: 10     # no stable pose this long after a move -> ERROR
-  max_moves: 12                # per card (back card: 2 align + hold, flip, flip back, release, turn)
+  max_moves: 12                # per card (back card: 2 align + turn, hold, flip, release, turn + corrections)
   card_gone_frames: 10         # frames without a card that count as "card removed"
   card_hold_frames: 8          # shorter gaps are missed detections: keep the last angle (card can't vanish)
   card_present_frames: 5       # frames with a card before pre_steps start

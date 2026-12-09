@@ -1,4 +1,4 @@
-"""Motor service for arduino/CardMotors (serial protocol v8). Standard library only.
+"""Motor service for arduino/CardMotors (serial protocol v9). Standard library only.
 
 One process (motor_server.py) owns the serial port. Everything else -- the PC
 button panel, motorctl.py, and the vision auto mode -- talks to it over a local
@@ -7,7 +7,8 @@ request's "req" number; events ("turn", "ack", "done", "failed", "auto",
 "estop", ...) are broadcast to every client.
 
 Motors (motors.json):
-  continuous  360-degree servos (table, flip): TURN for a time; degrees -> ms via ms_per_rev
+  continuous  360-degree servos (table, flip): TURN for a time; degrees -> ms via ms_per_rev.
+              The flip plate stops at its end switches (flat / flipped); the time is only its cap.
   positional  180-degree servo (align arm): MOVE to an angle; named positions home/hold
 The firmware enforces the kill switch and the interlocks (flip only while the arm
 holds the card, table only while the arm is up); this module reports its refusals.
@@ -26,8 +27,8 @@ import threading
 import time
 from typing import Callable
 
-READY = "READY8"
-BOOT = "BOOT8"           # unsolicited after an Arduino reset
+READY = "READY9"
+BOOT = "BOOT9"           # unsolicited after an Arduino reset
 HEARTBEAT_S = 0.25        # MotorBus sends HB this often
 HOST_TIMEOUT_S = 1.0      # firmware stops every motion after this much host silence
 VISION_SILENT_S = 1.5     # no "watching" from the camera process this long: its camera-stopped turns stop
@@ -44,18 +45,45 @@ NAK_TEXT = {
     "not_held": "the align arm must hold the card (move it to hold) before flipping",
     "not_released": "the align arm must be up (home) before the table turns",
     "reboot": "the Arduino restarted during the motion",
+    "unplugged": "the Arduino USB cable was disconnected during the motion",
     "arm_busy": "the arm moves only while table and flip are stopped",
     "busy": "motor is busy",
     "type": "wrong command for this motor type",
     "args": "the Arduino rejected the arguments",
-    "flip_not_level": "the flip plate may be standing after an interrupted flip: "
-                      "make it flat, then confirm with 'level' (패널: 뒤집기판 수평 확인)",
+    "flip_not_level": "the flip plate is not on its flat end switch: hold the card with the arm "
+                      "and turn the flip back (dir -1); it stops at the switch",
+    "switch_fault": "both flip end switches read pressed: check their wiring (a broken wire reads pressed)",
+    "at_switch": "the flip plate is already at that end switch",
 }
 FLIP_MAX_MS = 20000  # firmware MAX_FLIP_MS
+FLIP_OUT_DIR = 1     # firmware FLIP_OUT_DIR: this flip dir runs to the flipped switch, the other to the flat one
+FLIP_SWITCH_DEG = 180.0  # where the fake's flipped switch sits (the flat one is at 0)
 
 
+UNPLUGGED = "Arduino USB is disconnected: plug it back in (it reconnects by itself)"
 ARM_UNKNOWN = ("the align arm position is unknown (start, Arduino reset or kill): "
                "move it home first (move align home) before the table turns")
+
+
+DEFAULT_PINS = (8, 6, 7)   # firmware default signal pins: table, flip, align arm
+KILL_PIN = 2
+
+
+def check_pins(pins, count: int) -> list[int]:
+    """Servo signal pins for an Uno: 3..19 (A0..A5 = 14..19), all different; 0/1 are USB serial,
+    2 is the kill switch. Raises CommandError otherwise."""
+    try:
+        values = [int(pin) for pin in pins]
+    except (TypeError, ValueError):
+        raise CommandError("pins must be whole numbers") from None
+    if len(values) != count:
+        raise CommandError(f"give {count} pins, one per motor")
+    if any(not 3 <= pin <= 19 or pin == 13 for pin in values):
+        raise CommandError("pins must be 3..19 except 13 (0/1 are USB serial, 2 is the kill switch, "
+                           "13 blinks on every reset)")
+    if len(set(values)) != len(values):
+        raise CommandError("every motor needs its own pin")
+    return values
 
 
 class CommandError(ValueError):
@@ -118,14 +146,14 @@ def find_serial_port() -> str:
 
 # ----- links -------------------------------------------------------------------
 class FakeArduino:
-    """Behaves like CardMotors.ino v8 (replies, timing, interlocks, kill switch) without hardware.
+    """Behaves like CardMotors.ino v9 (replies, timing, interlocks, kill switch) without hardware.
 
     Motor 0 table and 1 flip are continuous, 2 is the positional align arm.
     press_kill(True/False) simulates the kill switch.
     """
 
     def __init__(self, motor_count: int = 3, clock: Callable[[], float] = time.monotonic,
-                 deg_per_s: float = 13.0, home_deg: int = 180, hold_deg: int = 0,
+                 deg_per_s: float = 13.0, home_deg: int = 180, hold_deg: int = 25,
                  speeds: dict[int, tuple[float, float]] | None = None):
         self.clock = clock
         self.count = motor_count
@@ -137,7 +165,7 @@ class FakeArduino:
         self.angles = [0.0] * motor_count  # continuous: simulated shaft angle, for display/tests
         self.arm_angle, self.arm_known, self.arm_attached = float(home_deg), False, False
         self.kill_pressed, self.latched, self.kill_clear_since = False, False, clock()
-        self.flip_level = True
+        self.pins = list(DEFAULT_PINS[:motor_count])
         self.lock = threading.RLock()  # the simulated camera reads angles from another thread
         self.heartbeat_on, self.last_host = False, clock()
 
@@ -179,9 +207,22 @@ class FakeArduino:
         elif name == "ESTOP":
             self._kill(now)
         elif name == "LEVEL":
-            if self.turns[FLIP_INDEX] is None:
-                self.flip_level = True
             self.out.append(f"LEVEL {int(self.flip_level)}")
+        elif name == "SW":
+            self.out.append(f"SW {int(self.flip_level)} {int(self._flip_switch(FLIP_OUT_DIR))}")
+        elif name == "PINS":
+            if len(parts) > 1:
+                try:
+                    pins = check_pins(parts[1:], self.count)
+                except CommandError:
+                    self.out.append("PINS ERR ARGS")
+                    return
+                if any(turn is not None for turn in self.turns):
+                    self.out.append("PINS ERR BUSY")
+                    return
+                self.pins = pins
+                self.arm_attached, self.arm_known = False, False
+            self.out.append("PINS " + " ".join(map(str, self.pins)))
         elif name == "RESET":
             if self.kill_pressed or now - self.kill_clear_since < 0.1:
                 self._nak(0, "ESTOP_ACTIVE")
@@ -190,6 +231,18 @@ class FakeArduino:
                 self.out.append("ESTOP 0")
         else:
             self.out.append("ERR_UNKNOWN")
+
+    def _flip_switch(self, direction: int) -> bool:
+        """The end switch a flip in `direction` runs to is pressed (plate within 1 deg of it)."""
+        if self.count <= FLIP_INDEX:
+            return False
+        end = FLIP_SWITCH_DEG if direction == FLIP_OUT_DIR else 0.0
+        return abs(self.angles[FLIP_INDEX] - end) <= 1.0
+
+    @property
+    def flip_level(self) -> bool:
+        """The flat end switch is pressed (firmware LEVEL / table interlock)."""
+        return self.count <= FLIP_INDEX or self._flip_switch(-FLIP_OUT_DIR)
 
     def _arm_holds(self) -> bool:
         return (self.arm_known and self.arm_angle == self.hold_deg and self.turns[ARM_INDEX] is None
@@ -221,8 +274,8 @@ class FakeArduino:
                 return self._nak(turn_id, "FLIP_NOT_LEVEL")
             if motor == FLIP_INDEX and b > FLIP_MAX_MS:
                 return self._nak(turn_id, "ARGS")
-            if motor == FLIP_INDEX:
-                self.flip_level = False
+            if motor == FLIP_INDEX and self._flip_switch(a):
+                return self._nak(turn_id, "AT_SWITCH")
             self.turns[motor] = {"id": turn_id, "kind": "turn", "dir": a, "limit": b / 1000,
                                  "start": now, "stop": None, "host": False, "lost": False}
         else:
@@ -250,6 +303,8 @@ class FakeArduino:
         turn["stop"], turn["host"] = now, True
         if turn["kind"] == "move":
             turn["held_at"] = self._arm_now(turn, now)
+            if now - turn["start"] < turn["homing"]:
+                turn["lost_position"] = True  # stopped while homing: the firmware forgets the angle
 
     def _kill(self, now: float) -> None:
         for motor, turn in enumerate(self.turns):
@@ -272,12 +327,12 @@ class FakeArduino:
 
     def reboot(self) -> None:
         """Simulate a board reset (brown-out, port reopen): motions vanish, the arm is unknown,
-        and the kill latch survives like the firmware's EEPROM latch."""
+        and a software ESTOP is cleared (firmware KILL_SWITCH = false); a pressed switch still latches."""
         with self.lock:
             self.turns = [None] * self.count
             self.arm_attached, self.arm_known = False, False
             self.heartbeat_on = False
-            self.latched = self.latched or self.kill_pressed
+            self.latched = self.kill_pressed
             self.out.append(f"{BOOT} {self.count} ESTOP {int(self.latched)}")
 
     def press_kill(self, pressed: bool) -> None:
@@ -313,6 +368,8 @@ class FakeArduino:
                         continue
                 if now >= turn["stop"] + ARM_SETTLE_MS / 1000:
                     self.arm_angle = float(turn["held_at"])
+                    if turn.get("lost_position"):
+                        self.arm_known = False
                     if self.arm_angle == self.home_deg:
                         self.arm_attached = False
                     run_ms = int(round((turn["stop"] + ARM_SETTLE_MS / 1000 - turn["start"]) * 1000))
@@ -321,8 +378,21 @@ class FakeArduino:
                     self.turns[motor] = None
                 continue
             run_start = turn["start"] + ARM_MS / 1000
+            if motor == FLIP_INDEX and turn["stop"] is None:
+                # end switch: the firmware stops at once (no ramp) when the plate reaches it
+                end = FLIP_SWITCH_DEG if turn["dir"] == FLIP_OUT_DIR else 0.0
+                reach = run_start + max(0.0, (end - self.angles[motor]) * turn["dir"]) / self._speed(motor, turn["dir"])
+                if reach <= run_start + turn["limit"] and now >= reach:
+                    turn["stop"], turn["switch"] = reach, True
             if turn["stop"] is None and now - run_start >= turn["limit"]:
                 turn["stop"] = run_start + turn["limit"]
+            if turn.get("switch"):
+                if now >= turn["stop"] + SETTLE_MS / 1000:
+                    run_ms = int(round(max(0.0, turn["stop"] - run_start) * 1000))
+                    self.angles[motor] = FLIP_SWITCH_DEG if turn["dir"] == FLIP_OUT_DIR else 0.0
+                    self.out.append(f"DONE {turn['id']} {motor} REACHED {run_ms}")
+                    self.turns[motor] = None
+                continue
             if turn["stop"] is not None:
                 brake_start = max(turn["stop"], run_start)
                 if now >= brake_start + (RAMP_MS + SETTLE_MS) / 1000:
@@ -330,8 +400,6 @@ class FakeArduino:
                     self.angles[motor] += turn["dir"] * self._speed(motor, turn["dir"]) * (
                         run_ms / 1000 + (RAMP_MS / 2000 if run_ms else 0))
                     outcome = "HOST_LOST" if turn["lost"] else "STOPPED" if turn["host"] else "TIMEOUT"
-                    if motor == FLIP_INDEX and outcome == "TIMEOUT":
-                        self.flip_level = True
                     self.out.append(f"DONE {turn['id']} {motor} {outcome} {run_ms}")
                     self.turns[motor] = None
 
@@ -351,6 +419,8 @@ class FakeArduino:
             brake = turn["stop"] if turn["stop"] is not None else now
             running = max(0.0, min(now, brake) - run_start)
             braking = max(0.0, min(now - brake, RAMP_MS / 1000)) if turn["stop"] is not None else 0.0
+            if turn.get("switch"):
+                braking = 0.0  # stopped at the end switch without a ramp
             return angle + turn["dir"] * self._speed(motor, turn["dir"]) * (running + braking / 2)
 
     def _speed(self, motor: int, direction: int) -> float:
@@ -376,52 +446,137 @@ class FakeArduino:
 
 
 class SerialLink:
-    """Non-blocking line link to the real Arduino with the READY8 handshake."""
+    """Non-blocking line link to the real Arduino with the READY9 handshake.
 
-    def __init__(self, port: str, baud: int = 115200, *, handshake_seconds: float = 6.0):
-        import serial  # pyserial; Raspberry Pi OS: sudo apt install python3-serial
-        self.name = port
+    Pulling the USB cable is a normal way to stop the rig, so a lost port is not fatal: the link
+    reports "LINK 0", drops what is sent meanwhile, reopens the port about once a second (any
+    Arduino port when find is given) and reports "LINK 1 ESTOP <0|1>" after a fresh handshake.
+    """
+
+    RETRY_S = 1.0
+    HANDSHAKE_S = 6.0
+    BOOT_QUIET_S = 2.0
+
+    def __init__(self, port: str, baud: int = 115200, *, handshake_seconds: float = 6.0,
+                 find: Callable[[], str] | None = None, serial_module=None):
+        if serial_module is None:
+            import serial as serial_module  # pyserial; Raspberry Pi OS: sudo apt install python3-serial
+        self.serial = serial_module
+        self.name, self.baud, self.find = port, baud, find
+        self.port = None
+        self.buffer = ""
+        self.estop_at_start = True
+        self.state = "lost"            # lost -> handshake -> connected
+        self.error: str | None = None  # why the last reconnect attempt failed
+        self.next_try = 0.0
+        self.deadline = self.next_ping = 0.0
+        self.events: list[str] = []
+        # The first connection is waited for: a missing or wrong board is an error at start.
+        self._open(self.name)
+        self.deadline = time.monotonic() + handshake_seconds
+        while self.state == "handshake":
+            self.events.clear()
+            self._handshake(time.monotonic())
+            if self.state == "lost":
+                raise OSError(self.error)
+            time.sleep(0.02)
+        self.events.clear()
+
+    @property
+    def connected(self) -> bool:
+        return self.state == "connected"
+
+    def _open(self, port: str) -> None:
         # Linux lets a second process open the same tty (and reset the board via DTR): refuse that.
         # Windows ports are exclusive already, and pyserial's flag is POSIX-only.
         extra = {"exclusive": True} if os.name == "posix" else {}
-        self.port = serial.Serial(port, baud, timeout=0, write_timeout=1, **extra)
-        self.buffer = ""
-        self.estop_at_start = True
-        deadline = time.monotonic() + handshake_seconds
-        # Opening the port resets most Uno/Nano boards: retry until the sketch answers.
-        while time.monotonic() < deadline:
-            self.send("PING")
-            pause = time.monotonic() + 0.5
-            while time.monotonic() < pause:
-                for line in self.poll():  # a BOOT8 line from the reset is skipped here
-                    if line.startswith(READY):
-                        self.estop_at_start = line.split()[-1] == "1"
-                        self.send("STOP")
-                        return
-                    if line.startswith("READY"):
-                        self.port.close()
-                        raise OSError(f"{port} runs an older sketch ({line.split()[0]}); "
-                                      "upload arduino/CardMotors")
-                time.sleep(0.02)
-        self.port.close()
-        raise OSError(f"No {READY} from {port}; is arduino/CardMotors uploaded?")
+        self.port = self.serial.Serial(port, self.baud, timeout=0, write_timeout=1, **extra)
+        self.name, self.buffer = port, ""
+        self.state = "handshake"
+        self.deadline = time.monotonic() + self.HANDSHAKE_S
+        # Opening the port resets the board. Old Nano/CH340 bootloaders stay in the bootloader
+        # while bytes arrive, so an early PING keeps the sketch from ever starting: wait for
+        # BOOT9 or this long before the first PING.
+        self.next_ping = time.monotonic() + self.BOOT_QUIET_S
 
-    def send(self, line: str) -> None:
-        self.port.write((line + "\n").encode("ascii"))
+    def _lose(self, why: str) -> None:
+        was_connected = self.state == "connected"
+        try:
+            if self.port is not None:
+                self.port.close()
+        except Exception:
+            pass
+        self.port, self.state, self.error = None, "lost", why
+        self.next_try = time.monotonic() + self.RETRY_S
+        if was_connected:
+            self.events.append("LINK 0")
 
-    def poll(self) -> list[str]:
-        waiting = self.port.in_waiting
-        if waiting:
-            self.buffer += self.port.read(waiting).decode("ascii", errors="replace")
+    def _handshake(self, now: float) -> None:
+        for line in self._read():
+            if line.startswith(BOOT):
+                self.next_ping = now  # the sketch is running: no bootloader left to disturb
+            if line.startswith(READY):
+                self.estop_at_start = line.split()[-1] == "1"
+                self.state, self.error = "connected", None
+                self._write("STOP")
+                self.events.append(f"LINK 1 ESTOP {int(self.estop_at_start)}")
+                return
+            if line.startswith("READY"):
+                return self._lose(f"{self.name} runs an older sketch ({line.split()[0]}); upload arduino/CardMotors")
+        if now >= self.next_ping:  # ping until the sketch answers
+            self.next_ping = now + 0.5
+            self._write("PING")
+        if self.state == "handshake" and now > self.deadline:
+            self._lose(f"No {READY} from {self.name}; is arduino/CardMotors uploaded?")
+
+    def _write(self, line: str) -> None:
+        if self.port is None:
+            return
+        try:
+            self.port.write((line + "\n").encode("ascii"))
+        except (OSError, self.serial.SerialException) as error:
+            self._lose(f"Arduino USB lost ({error})")
+
+    def _read(self) -> list[str]:
+        if self.port is None:
+            return []
+        try:
+            waiting = self.port.in_waiting
+            if waiting:
+                self.buffer += self.port.read(waiting).decode("ascii", errors="replace")
+        except (OSError, self.serial.SerialException) as error:
+            self._lose(f"Arduino USB lost ({error})")
+            return []
         lines = self.buffer.split("\n")
         self.buffer = lines.pop()
         return [line.strip() for line in lines if line.strip()]
+
+    def send(self, line: str) -> None:
+        if self.state == "connected":  # unplugged: nothing to send to (MotorBus refuses motions)
+            self._write(line)
+
+    def poll(self) -> list[str]:
+        now = time.monotonic()
+        lines: list[str] = []
+        if self.state == "connected":
+            lines = self._read()
+        elif self.state == "handshake":
+            self._handshake(now)
+        elif now >= self.next_try:
+            self.next_try = now + self.RETRY_S
+            try:
+                self._open(self.find() if self.find else self.name)
+            except (OSError, ValueError, self.serial.SerialException) as error:
+                self.error = f"Arduino not found ({error})"
+        events, self.events = self.events, []
+        return events + lines
 
     def close(self) -> None:
         try:
             self.send("STOP")
         finally:
-            self.port.close()
+            if self.port is not None:
+                self.port.close()
 
     def describe(self) -> str:
         return f"serial {self.name}"
@@ -441,6 +596,11 @@ class MotorBus:
         self.estop = bool(getattr(link, "estop_at_start", False))
         self.arm_angle: dict[str, int | None] = {n: None for n, m in self.motors.items() if m["type"] == "positional"}
         self.last_heartbeat = float("-inf")
+        self.pins: list[int] | None = None  # as the Arduino reports them (PINS)
+        self.pins_set = False
+
+    def connected(self) -> bool:
+        return bool(getattr(self.link, "connected", True))
 
     def arm_unknown(self) -> list[str]:
         """Positional motors whose angle is unknown (server start, Arduino reset, kill, lost DONE)."""
@@ -456,6 +616,8 @@ class MotorBus:
         if spec["type"] != kind:
             raise CommandError(f"{motor} is a {spec['type']} servo: use "
                                f"{'move' if spec['type'] == 'positional' else 'turn'}")
+        if not self.connected():
+            raise CommandError(UNPLUGGED)
         if self.estop:
             raise CommandError("kill switch / ESTOP is active: release it and press reset")
         if self.active(motor) is not None:
@@ -514,7 +676,9 @@ class MotorBus:
         if not 5 <= step <= 100:
             raise CommandError("step_ms must be 5..100")
         start = self.arm_angle.get(motor)
-        distance = abs(angle - (start if start is not None else 180))  # unknown: the firmware homes to 180 first
+        # unknown (boot, kill, a stopped move): it may home to 180 first or step on from where it
+        # stopped, so budget the longer of the two
+        distance = abs(angle - start) if start is not None else max(angle, 180 - angle)
         nominal = ARM_HOME_MS + distance * step + ARM_SETTLE_MS
         turn = self._start(motor, f"MOVE {{id}} {spec['index']} {angle} {step}",
                            {"kind": "move", "angle": angle, "nominal_ms": nominal, "limit_ms": nominal,
@@ -535,9 +699,22 @@ class MotorBus:
     def reset(self) -> None:
         self.link.send("RESET")
 
+    def set_pins(self, pins) -> None:
+        """Change the servo signal pins (the Arduino keeps them in EEPROM)."""
+        values = check_pins(pins, len(self.motors))
+        busy = [name for name in self.motors if self.active(name) is not None]
+        if busy:
+            raise CommandError(f"wait until motors stop: {', '.join(busy)}")
+        self.pins_set = True  # the firmware forgets the arm position on every successful set
+        self.link.send("PINS " + " ".join(map(str, values)))
+
     def level(self) -> None:
-        """Operator confirmed the flip plate is flat after an interrupted flip."""
+        """Ask whether the flip plate sits on its flat end switch (reply: LEVEL 0|1)."""
         self.link.send("LEVEL")
+
+    def switches(self) -> None:
+        """Ask for both flip end switches as read now (reply: SW <flat> <flipped>)."""
+        self.link.send("SW")
 
     def _fail(self, turn: dict, reason: str) -> dict:
         self.turns.pop(turn["id"], None)
@@ -588,7 +765,8 @@ class MotorBus:
                         "source": turn["source"]}
                 if len(parts) == 6 and parts[5].isdigit():
                     done["angle"] = int(parts[5])
-                    self.arm_angle[turn["motor"]] = int(parts[5])
+                    # a stopped move (above all one stopped while homing) leaves the arm unsure
+                    self.arm_angle[turn["motor"]] = int(parts[5]) if parts[3] == "REACHED" else None
                 self.last[turn["motor"]] = {"id": turn["id"], "result": parts[3].lower(), "run_ms": run_ms,
                                             **({"angle": done["angle"]} if "angle" in done else {})}
                 events.append(done)
@@ -600,8 +778,31 @@ class MotorBus:
                 events.append({"event": "estop", "on": self.estop})
             elif kind == "LEVEL" and len(parts) == 2 and parts[1] in ("0", "1"):
                 events.append({"event": "level", "on": parts[1] == "1"})
+            elif kind == "SW" and len(parts) == 3 and {parts[1], parts[2]} <= {"0", "1"}:
+                events.append({"event": "switches", "flat": parts[1] == "1", "flipped": parts[2] == "1"})
+            elif kind == "PINS" and len(parts) >= 2:
+                if parts[1] == "ERR":
+                    self.pins_set = False
+                    events.append({"event": "pins_refused", "reason": parts[2] if len(parts) > 2 else "?"})
+                elif all(part.isdigit() for part in parts[1:]):
+                    self.pins = [int(p) for p in parts[1:]]
+                    if self.pins_set:  # the answer to a set, not to a query
+                        self.pins_set = False
+                        for name in self.arm_angle:
+                            self.arm_angle[name] = None
+                    events.append({"event": "pins", "pins": self.by_name_pins()})
             elif kind == BOOT:
                 events.extend(self._rebooted(len(parts) == 4 and parts[3] == "1"))
+            elif kind == "LINK" and line == "LINK 0":
+                events.extend(self._fail(turn, "arduino_unplugged") for turn in list(self.turns.values()))
+                for name in self.arm_angle:
+                    self.arm_angle[name] = None
+                events.append({"event": "arduino", "connected": False, "detail": UNPLUGGED})
+            elif kind == "LINK" and len(parts) == 4:
+                # plugged back in: the board restarted, exactly like a reset
+                events.extend(self._rebooted(parts[3] == "1"))
+                events.append({"event": "arduino", "connected": True, "port": self.link.describe()})
+                self.link.send("PINS")
             elif kind.startswith("READY"):
                 continue
             else:
@@ -629,6 +830,12 @@ class MotorBus:
                        "detail": "Arduino restarted; move the arm home before turning the table"})
         return events
 
+    def by_name_pins(self) -> dict[str, int] | None:
+        if self.pins is None:
+            return None
+        return {name: self.pins[motor["index"]] for name, motor in self.motors.items()
+                if motor["index"] < len(self.pins)}
+
     def status(self) -> list[dict]:
         rows = []
         for name, motor in sorted(self.motors.items(), key=lambda item: item[1]["index"]):
@@ -636,7 +843,8 @@ class MotorBus:
             row = {"name": name, "label": motor.get("label", name), "index": motor["index"], "type": motor["type"],
                    "busy": turn is not None, "turn_id": turn["id"] if turn else None,
                    "source": turn["source"] if turn else None,
-                   "stop": turn["stop"] if turn else None, "last": self.last.get(name)}
+                   "stop": turn["stop"] if turn else None, "last": self.last.get(name),
+                   "pin": (self.by_name_pins() or {}).get(name)}
             if motor["type"] == "continuous":
                 row["ms_per_rev"] = motor["ms_per_rev"]
             else:
@@ -666,11 +874,15 @@ class CommandServer:
         self.port = self.listener.getsockname()[1]
         self.selector.register(self.listener, selectors.EVENT_READ)
         self.clients: dict[socket.socket, str] = {}
+        bus.link.send("PINS")  # learn the servo pins; the answer arrives as a "pins" event
 
     def poll(self, timeout: float = 0.01) -> None:
         for key, _ in self.selector.select(timeout):
             if key.fileobj is self.listener:
-                client, _ = self.listener.accept()
+                try:
+                    client, _ = self.listener.accept()
+                except OSError:  # a client that gave up before we got to it
+                    continue
                 client.setblocking(False)
                 self.clients[client] = ""
                 self.selector.register(client, selectors.EVENT_READ)
@@ -693,7 +905,7 @@ class CommandServer:
         self._check_vision_watch()
         for event in self.bus.poll():
             self.broadcast(event)
-            if ((event.get("event") == "estop" and event["on"]) or event.get("event") == "reboot"
+            if ((event.get("event") == "estop" and event["on"]) or event.get("event") in ("reboot", "arduino")
                     or (event.get("event") == "done" and event.get("outcome") == "HOST_LOST")):
                 # the mechanism may be stopped half way: the operator must look before auto resumes
                 self._set_auto(False)
@@ -733,6 +945,7 @@ class CommandServer:
             return {}
         if command == "status":
             return {"motors": self.bus.status(), "auto": self.auto, "link": self.bus.link.describe(),
+                    "arduino_connected": self.bus.connected(),
                     "estop": self.bus.estop,
                     "vision": self.vision_motors, "vision_name": self.vision_name}
         if command == "turn":
@@ -767,8 +980,25 @@ class CommandServer:
         if command == "reset":
             self.bus.reset()
             return {}
+        if command == "switches":
+            self.bus.switches()
+            return {}
         if command == "level":
             self.bus.level()
+            return {}
+        if command == "pins":
+            if "pins" not in request:
+                self.bus.link.send("PINS")  # the answer comes as a "pins" event
+                return {"pins": self.bus.by_name_pins()}
+            if self.auto:
+                raise CommandError("turn auto mode off first")
+            pins = request["pins"]
+            if isinstance(pins, dict):  # {"table": 8, ...}
+                unknown = [name for name in pins if name not in self.bus.motors]
+                if unknown or len(pins) != len(self.bus.motors):
+                    raise CommandError(f"give a pin for each motor: {', '.join(self.bus.motors)}")
+                pins = [pins[name] for name, _ in sorted(self.bus.motors.items(), key=lambda m: m[1]["index"])]
+            self.bus.set_pins(pins)
             return {}
         if command == "stop":
             turn_id = request.get("id")
@@ -783,6 +1013,8 @@ class CommandServer:
                 busy = [row["name"] for row in self.bus.status() if row["busy"]]
                 if busy:
                     raise CommandError(f"wait until motors stop: {', '.join(busy)}")
+                if not self.bus.connected():
+                    raise CommandError(UNPLUGGED)
                 if self.bus.arm_unknown():
                     raise CommandError(ARM_UNKNOWN)
             self._set_auto(bool(request["on"]))
@@ -1019,6 +1251,8 @@ def parse_text_command(line: str) -> dict:
 
     status | stop [ID] | auto on|off | turn MOTOR DEG +|- | vturn MOTOR DEG +|- | run MOTOR MS +|-
     calibrate MOTOR +|- MS_PER_REV | shutdown | move MOTOR ANGLE|POSITION | estop | reset | level
+    switches | sw            read both flip end switches (event "switches")
+    pins [TABLE FLIP ARM]   show or set the servo signal pins (motor index order)
     vturn = turn stopped by the camera (needs live_preview.py --motors running)
     """
     words = line.split()
@@ -1027,6 +1261,12 @@ def parse_text_command(line: str) -> dict:
     command = words[0].lower()
     if command in ("status", "shutdown", "estop", "reset", "level") and len(words) == 1:
         return {"cmd": command}
+    if command in ("switches", "sw") and len(words) == 1:
+        return {"cmd": "switches"}
+    if command == "pins":
+        if len(words) == 1:
+            return {"cmd": "pins"}
+        return {"cmd": "pins", "pins": words[1:]}
     if command == "move" and len(words) == 3:
         target = words[2]
         return {"cmd": "move", "motor": words[1], **({"angle": int(target)} if target.isdigit() else {"pos": target})}
@@ -1054,5 +1294,5 @@ def parse_text_command(line: str) -> dict:
             request["stop"] = "vision"
         return request
     raise CommandError("usage: status | stop [ID] | auto on|off | turn MOTOR DEG +|- | vturn MOTOR DEG +|- | "
-                       "run MOTOR MS +|- | move MOTOR ANGLE|home|hold | estop | reset | level | "
+                       "run MOTOR MS +|- | move MOTOR ANGLE|home|hold | estop | reset | level | sw | pins [P0 P1 P2] | "
                        "calibrate MOTOR +|- MS_PER_REV | shutdown")

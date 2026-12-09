@@ -17,7 +17,9 @@ from cardvision.vision.pipeline import VisionPipeline
 from cardvision.vision.geometry import order_quad
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILE = ROOT / "config_turntable.yaml"
+from small_card_profile import small_card_profile
+
+PROFILE = small_card_profile()  # rig profile, but accepting the smaller synthetic cards
 DEMO_SPEC = importlib.util.spec_from_file_location("turntable_demo", ROOT / "tools" / "generate_demo.py")
 demo = importlib.util.module_from_spec(DEMO_SPEC)
 DEMO_SPEC.loader.exec_module(demo)
@@ -168,6 +170,7 @@ class TurntableReviewTests(unittest.TestCase):
         for y in (240, 247):
             cv2.line(stage, (410, y), (434, y), (58, 85, 101), 1)
         config = load_config(PROFILE)
+        config["card"]["normalized_width"] = 384  # the drawn contact is sized for this card resolution
         _, guarded = VisionPipeline(config).process_image(stage)
         config["chip"].pop("confirmation_region")
         _, before = VisionPipeline(config).process_image(stage)
