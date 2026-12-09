@@ -23,7 +23,8 @@ from connection import Target, load_settings
 ROOT = Path(__file__).resolve().parents[1]
 CARD_VISION = ROOT / "card_vision"
 ANGLES = (90, 180, 360)
-POSITION_TEXT = {"hold": "잡기", "home": "올리기"}
+POSITION_TEXT = {"hold": "잡기", "home": "올리기(home)"}
+ARM_UNKNOWN_TEXT = "정렬 팔 위치를 모릅니다 (시작·재시작·킬 후). 정렬 팔 '올리기(home)'를 먼저 누르세요."
 FAIL_TEXT = {"arduino_not_held": "정렬 팔이 카드를 잡고 있어야 뒤집을 수 있습니다 (먼저 '잡기')",
              "arduino_not_released": "정렬 팔을 올려야 회전판이 돕니다 (먼저 '올리기')",
              "arduino_arm_busy": "회전판·뒤집기가 멈춘 뒤에 정렬 팔을 움직일 수 있습니다",
@@ -35,6 +36,9 @@ NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
 # What the Pi needs to run the vision and motor programs (not data, outputs, or tests).
 SYNC_PATTERNS = ("*.py", "*.yaml", "motors.json", "requirements.txt", "cardvision/**/*.py",
                  "tools/*.py", "models/*")
+
+
+UNPLUGGED_TEXT = "아두이노 USB 연결 끊김: 선을 다시 꽂으면 저절로 다시 연결됩니다"
 
 
 def console_python() -> str:
@@ -97,6 +101,8 @@ class Panel:
         self.process: subprocess.Popen | None = None
         self.messages: queue.Queue = queue.Queue()
         self.rows: dict[str, dict] = {}
+        self.pin_values: dict[str, tk.StringVar] = {}  # motor -> servo signal pin entry
+        self.pins_sent = False  # a pin change awaits its reply
         self.auto = False
         self.simulated = True
         self.connected = False
@@ -108,6 +114,7 @@ class Panel:
         self.serial_port = tk.StringVar(root, value="auto")
         self.ms_value = tk.StringVar(root, value="10000")
         self.estop = False
+        self.arduino_ok = True  # False while the Arduino USB cable is out
         self.after_done: dict[str, str] = {}  # motor -> command to send when its move is done
         self.camera_stop = tk.BooleanVar(root, value=True)
         self.vision_motors: list[str] = []  # motors the camera process can stop (live_preview --motors)
@@ -169,10 +176,15 @@ class Panel:
         self.reset_button = ttk.Button(kill, text="킬 해제", command=lambda: self.send("reset"))
         self.reset_button.pack(side="left", padx=8)
         # After an interrupted flip the Arduino keeps the table locked until someone has looked.
-        self.level_button = ttk.Button(kill, text="뒤집기판 수평 확인", command=lambda: self.send("level"))
+        self.level_button = ttk.Button(kill, text="뒤집기판 스위치 확인", command=lambda: self.send("switches"))
         self.level_button.pack(side="left", padx=8)
         self.kill_label = ttk.Label(kill, text="", style="KillState.TLabel")
         self.kill_label.pack(side="left", padx=8)
+
+        # Servo signal pins: the Arduino keeps them (EEPROM), so rewiring needs no new sketch.
+        self.pin_frame = ttk.Frame(kill)
+        self.pin_frame.pack(side="right")
+        self.pin_button = ttk.Button(self.pin_frame, text="핀 적용", command=self.apply_pins)
 
         self.motor_frame = ttk.Frame(self.parent, style="Card.TFrame", padding=12)
         self.motor_frame.pack(fill="x", padx=16, pady=4 if self.embedded else 10)
@@ -202,7 +214,35 @@ class Panel:
         self.log.pack(fill="both", expand=True, padx=16, pady=(4, 8) if self.embedded else (10, 16))
         self.set_connected(False)
 
+    def build_pins(self, motors: list[dict]) -> None:
+        for child in self.pin_frame.winfo_children():
+            if child is not self.pin_button:
+                child.destroy()
+        self.pin_button.pack_forget()
+        self.pin_values.clear()
+        ttk.Label(self.pin_frame, text="서보 핀 (3~19, A0=14 · 2·13번 제외)").pack(side="left")
+        for motor in motors:
+            value = tk.StringVar(self.root, value="" if motor.get("pin") is None else str(motor["pin"]))
+            self.pin_values[motor["name"]] = value
+            ttk.Label(self.pin_frame, text=motor["label"]).pack(side="left", padx=(10, 3))
+            ttk.Entry(self.pin_frame, textvariable=value, width=4).pack(side="left")
+        self.pin_button.pack(side="left", padx=(8, 0))
+
+    def show_pins(self, pins: dict | None) -> None:
+        for name, pin in (pins or {}).items():
+            if name in self.pin_values:
+                self.pin_values[name].set(str(pin))
+
+    def apply_pins(self) -> None:
+        pins = {name: value.get().strip() for name, value in self.pin_values.items()}
+        if not all(pin.isdigit() for pin in pins.values()):
+            self.status.set("핀 번호를 모두 숫자로 입력하세요")
+            return
+        self.pins_sent = True
+        self.send(json.dumps({"cmd": "pins", "pins": {name: int(pin) for name, pin in pins.items()}}))
+
     def build_rows(self, motors: list[dict]) -> None:
+        self.build_pins(motors)
         for child in self.motor_frame.winfo_children():
             child.destroy()
         previous = {name: row.get("last_run") for name, row in self.rows.items()}
@@ -273,6 +313,17 @@ class Panel:
         if row is not None and row.get("positional"):
             row["rev"].configure(text=f"현재 {angle}°" if angle is not None else "현재 위치 모름 (처음엔 180°로 이동)")
 
+    def arm_names(self) -> list[str]:
+        return [name for name, row in self.rows.items() if row.get("positional")]
+
+    def home_arms(self, names: list[str]) -> None:
+        """Send arms whose position is unknown (after connect / Arduino restart) home, so the table may turn."""
+        if self.estop or not self.arduino_ok:
+            return  # the move would be refused; the button still works once the kill is released
+        for name in names:
+            self.write_log(f"{name} 위치 모름 → 자동으로 home(올리기)")
+            self.send(f"move {name} home")
+
     def align_sweep(self, motor: str) -> None:
         self.after_done[motor] = f"move {motor} home"
         self.send(f"move {motor} hold")
@@ -340,6 +391,7 @@ class Panel:
     def set_connected(self, connected: bool) -> None:
         self.connected = connected
         if not connected:
+            self.after_done.clear()  # a follow-up move from the old session must never fire later
             self.connect_button.configure(text="연결")
             for row in self.rows.values():
                 row["state"].configure(text="연결 끊김")
@@ -483,19 +535,30 @@ class Panel:
             return
         event = message.get("event")
         if event == "connected":
+            self.arduino_ok = True  # the status reply below tells the truth about the USB link
             self.set_connected(True)
             self.send("status")
         elif message.get("reply"):
+            if self.pins_sent:
+                self.pins_sent = False
+                if not message.get("ok"):
+                    self.send("pins")  # put the pins the Arduino really uses back in the boxes
             if not message.get("ok"):
                 self.after_done.clear()
-                self.write_log(f"거절: {message.get('error')}")
-                self.status.set(f"거절: {message.get('error')}")
+                error = message.get("error") or ""
+                if error.startswith("the align arm position is unknown"):  # motors.ARM_UNKNOWN
+                    error = ARM_UNKNOWN_TEXT
+                self.write_log(f"거절: {error}")
+                self.status.set(f"거절: {error}")
             elif "motors" in message and "link" in message:
                 self.auto = bool(message.get("auto"))
+                self.arduino_ok = message.get("arduino_connected", True)
                 self.set_estop(bool(message.get("estop")))
                 self.build_rows(message["motors"])
                 self.set_vision(message.get("vision") or [], message.get("vision_name"))
-                self.status.set(f"연결됨 · {message.get('link')}")
+                self.status.set(f"연결됨 · {message.get('link')}" if self.arduino_ok else UNPLUGGED_TEXT)
+                self.home_arms([m["name"] for m in message["motors"]
+                                if "home" in (m.get("positions") or {}) and m.get("angle") is None])
             elif "auto" in message:
                 self.auto = bool(message["auto"])
                 self.refresh_buttons()
@@ -543,15 +606,44 @@ class Panel:
         elif event == "estop":
             self.set_estop(bool(message["on"]))
             self.write_log("비상정지 걸림: 모든 모터 정지" if self.estop else "킬 해제됨")
+        elif event == "arduino":
+            self.arduino_ok = bool(message.get("connected"))
+            if self.arduino_ok:
+                self.status.set("아두이노 다시 연결됨 (재시작됨)")
+                self.write_log("아두이노 USB 다시 연결됨: 진행 중이던 동작 취소, 팔 위치 모름")
+                self.home_arms(self.arm_names())
+            else:
+                self.after_done.clear()
+                self.auto = False
+                self.status.set(UNPLUGGED_TEXT)
+                self.write_log("아두이노 USB 연결 끊김: 모든 동작 취소, 자동 모드 꺼짐")
+            self.refresh_buttons()
         elif event == "reboot":
             self.set_estop(bool(message.get("estop")))
-            self.status.set("아두이노가 재시작됐습니다. 회전판을 돌리기 전에 팔을 home으로 보내세요.")
+            self.status.set("아두이노가 재시작됐습니다.")
             self.write_log("아두이노 재시작: 진행 중이던 동작 취소, 팔 위치 모름")
+            self.home_arms(self.arm_names())
         elif event == "level":
             if message.get("on"):
-                self.write_log("뒤집기판 수평 확인됨: 회전판을 다시 돌릴 수 있습니다")
+                self.write_log("뒤집기판 수평 스위치 눌림: 회전판을 돌릴 수 있습니다")
             else:
-                self.write_log("뒤집기판 수평 확인 거절: 뒤집기가 아직 동작 중")
+                self.write_log("뒤집기판 수평 스위치 안 눌림: 팔로 잡고 뒤집기를 역방향(-)으로 돌리면 스위치에서 멈춥니다")
+        elif event == "switches":
+            def state(on):
+                return "눌림" if on else "안 눌림"
+            text = (f"스위치: 원위치(22번) {state(message.get('flat'))}, "
+                    f"뒤집힘(24번) {state(message.get('flipped'))}")
+            if message.get("flat") and message.get("flipped"):
+                text += " -> 둘 다 눌림: 배선 확인(빠진 선, NO 단자, GND)"
+            self.status.set(text)
+            self.write_log(text)
+        elif event == "pins":
+            self.show_pins(message.get("pins"))
+            self.write_log("서보 핀: " + ", ".join(f"{name} {pin}" for name, pin in (message.get("pins") or {}).items()))
+        elif event == "pins_refused":
+            why = "모터가 동작 중" if message.get("reason") == "BUSY" else "잘못된 핀 번호"
+            self.status.set(f"핀 변경 거절: {why}")
+            self.write_log(f"핀 변경 거절: {why}")
         elif event == "vision_stalled":
             self.write_log("카메라 처리가 멈춰 카메라 정지 회전을 멈췄습니다")
         elif event == "reset_refused":
@@ -576,7 +668,12 @@ class Panel:
             self.write_log(f"자동 모드 {'켜짐' if self.auto else '꺼짐'}")
             self.refresh_buttons()
         elif event == "disconnected":
+            # the motor server is gone: nothing a motor button sends can work now
+            self.arduino_ok = False
+            self.after_done.clear()
+            self.status.set("모터 서버 연결 끊김: '서버 재시작'을 누르세요")
             self.write_log("서버 연결 종료")
+            self.refresh_buttons()
         elif event != "ack":
             self.write_log(line)
 
@@ -611,7 +708,7 @@ class Panel:
         self.refresh_buttons()
 
     def refresh_buttons(self) -> None:
-        manual = self.connected and not self.auto and not self.estop
+        manual = self.connected and not self.auto and not self.estop and self.arduino_ok
         for row in self.rows.values():
             busy = row["turn_id"] is not None
             for button in row["buttons"]:
@@ -620,7 +717,9 @@ class Panel:
         for button in (self.auto_button, self.stop_all, self.restart_button, self.kill_button, self.reset_button,
                        self.level_button):
             button.state(["!disabled"] if self.connected else ["disabled"])
-        if self.estop:
+        self.pin_button.state(["!disabled"] if manual and not any(
+            row["turn_id"] is not None for row in self.rows.values()) else ["disabled"])
+        if self.estop or not self.arduino_ok:
             self.auto_button.state(["disabled"])
         self.sync_button.state(["disabled"] if self.syncing else ["!disabled"])
         self.camera_check.state(["!disabled"] if self.connected and self.vision_motors else ["disabled"])

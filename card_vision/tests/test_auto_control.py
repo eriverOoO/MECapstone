@@ -5,10 +5,8 @@ import unittest
 from cardvision.auto import AutoController, parse_auto_settings, wrap_axis_delta
 
 CONFIG = {
-    "table_motor": "table", "flip_motor": "flip", "arm_motor": "align", "target_pose": "FRONT_DOWN",
-    "table_moves": {"FRONT_RIGHT": {"deg": 90, "dir": 1}, "FRONT_LEFT": {"deg": 90, "dir": -1},
-                    "FRONT_UP": {"deg": 180, "dir": 1}},
-    "flip": {"deg": 180, "dir": 1, "return_dir": -1}, "flip_mirror": "up_down", "pre_steps": [],
+    "table_motor": "table", "flip_motor": "flip", "arm_motor": "align", "target_pose": "FRONT_LEFT",
+    "flip": {"deg": 180, "dir": 1}, "pre_steps": [],
 }
 MS_PER_DEG = 28000 / 360
 
@@ -45,12 +43,15 @@ class Harness:
         self.t += dt
         self.c.observe(pose, card, angle if card else None, self.t)
 
-    def finish(self, outcome="TIMEOUT"):
-        """DONE for the current move and any chained ones (hold -> flip), then let it settle."""
+    def finish(self, outcome=None):
+        """DONE for the current move and any chained ones (hold -> flip), then let it settle.
+        Default outcome as the firmware reports it: REACHED for arm moves and flips (end switch),
+        TIMEOUT for table turns."""
         while self.c.state == "MOVING":
             move_id = self.c.move["id"]
+            done = outcome or ("REACHED" if self.c.move["kind"] in ("position", "switch") else "TIMEOUT")
             self.c.handle_event({"event": "ack", "id": move_id}, self.t)
-            self.c.handle_event({"event": "done", "id": move_id, "outcome": outcome, "run_ms": 1}, self.t)
+            self.c.handle_event({"event": "done", "id": move_id, "outcome": done, "run_ms": 1}, self.t)
             self.frame(dt=1.0)  # past settle_seconds -> next chained step or WAIT_POSE
         self.assertState("WAIT_POSE")
 
@@ -61,8 +62,8 @@ class Harness:
 class SettingsTests(unittest.TestCase):
     def test_validation(self):
         parse_auto_settings(CONFIG)
-        for bad in ({"target_pose": "BACK_VERTICAL"}, {"flip_mirror": "diagonal"},
-                    {"table_moves": {"FRONT_RIGHT": {"deg": 90, "dir": 1}}},
+        for bad in ({"target_pose": "BACK_VERTICAL"}, {"target_pose": "FRONT_UP"},
+                    {"table_align": {"tolerance_deg": 10, "stop_window_deg": 5}}, {"table_align": {"cw_dir": 0}},
                     {"flip": {"deg": 180, "dir": 0}}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse_auto_settings({**CONFIG, **bad})
@@ -161,75 +162,124 @@ class FlowTests(unittest.TestCase):
 
     def test_front_target_is_aligned_without_moves(self):
         h = Harness()
-        h.frame("FRONT_DOWN")
+        h.frame("FRONT_LEFT")
         h.assertState("ALIGNED")
         self.assertEqual(h.motors.turns, [])
 
-    def test_front_turn_stops_by_vision_then_verifies(self):
+    def test_vertical_pose_on_a_horizontal_card_is_an_error(self):
         h = Harness()
-        h.frame("FRONT_RIGHT", 0.0)
-        self.assertEqual(h.motors.turns, [("table", 1, 90.0)])
-        h.c.handle_event({"event": "ack", "id": 1}, h.t)
-        angle = 0.0
-        while not h.motors.stops:
-            angle += 5.0
-            h.frame("UNKNOWN", angle % 180)
-            self.assertLess(angle, 100)
-        self.assertAlmostEqual(angle, 86, delta=5)
-        h.c.handle_event({"event": "done", "id": 1, "outcome": "STOPPED", "run_ms": 1}, h.t)
-        h.frame("FRONT_DOWN", 90.0)  # read before settle ends: ignored
-        h.assertState("SETTLING")
-        h.frame(dt=1.0)
-        h.frame("FRONT_DOWN", 90.0)
-        h.assertState("ALIGNED")
-        self.assertGreaterEqual(h.resets, 2)
+        h.frame("FRONT_UP", 3)
+        self.assertEqual((h.c.state, h.c.reason), ("ERROR", "card_horizontal_but_pose_front_up"))
 
-    def test_table_turn_removes_the_landing_skew(self):
-        for pose, angle, expected in (("FRONT_RIGHT", 6.0, ("table", 1, 84.0)),
-                                      ("FRONT_LEFT", 6.0, ("table", -1, 96.0)),
-                                      ("FRONT_UP", 84.0, ("table", 1, 186.0))):
-            with self.subTest(pose=pose):
+    def axis_turn_until(self, h, angles, pose="UNKNOWN"):
+        """ACK the current table turn, feed angles until a STOP goes out; returns the angle it stopped at."""
+        move_id = h.c.move["id"]
+        h.c.handle_event({"event": "ack", "id": move_id}, h.t)
+        for angle in angles:
+            h.frame(pose, angle)
+            if move_id in h.motors.stops:
+                return angle
+        return None
+
+    def test_table_turns_the_short_way_until_the_axis_is_near_zero(self):
+        for start, direction in ((35, 1), (85, 1), (95, -1), (150, -1)):
+            with self.subTest(start=start):
                 h = Harness()
-                h.frame(pose, angle)
-                self.assertEqual(h.motors.turns[0][:2], expected[:2])
-                self.assertAlmostEqual(h.motors.turns[0][2], expected[2])
-
-    def test_back_card_chip_already_down_needs_no_table_turn(self):
+                h.frame("FRONT_LEFT", start)
+                self.assertEqual(h.motors.turns, [("table", direction, 360.0)])
+                self.assertEqual(h.c.move["kind"], "axis")
         h = Harness()
-        h.frame("BACK_HORIZONTAL")
-        self.assertEqual(h.motors.turns, [("align", "pos", "hold")])  # hold the card first
-        h.finish()
-        self.assertEqual(h.motors.turns[-1], ("flip", 1, 180.0))
-        self.assertEqual(h.resets, 2)  # only before the decision, not between hold and flip
-        h.frame("FRONT_UP")  # seen while flipped; up_down mirror -> chip will be DOWN
-        self.assertEqual(h.c.remembered, "FRONT_DOWN")
-        self.assertEqual(h.motors.turns[-1], ("flip", -1, 180.0))
-        h.finish()
-        self.assertEqual(h.motors.turns[-1], ("align", "pos", "home"))  # released after flipping back
-        h.frame("BACK_VERTICAL")
+        h.frame("FRONT_LEFT", 4.0)  # within +-5: no turn
         h.assertState("ALIGNED")
-        self.assertEqual(len(h.motors.turns), 4)
-
-    def test_back_card_turns_table_for_remembered_chip(self):
         h = Harness()
-        h.frame("BACK_VERTICAL")
-        h.finish()
-        h.frame("FRONT_RIGHT")  # left/right is not mirrored by an up_down flip
-        self.assertEqual(h.c.remembered, "FRONT_RIGHT")
-        h.finish()
-        h.frame("BACK_HORIZONTAL")
-        self.assertEqual(h.motors.turns[-1], ("table", 1, 90.0))
-        self.assertEqual(h.c.phase, "back_rotate")
-        h.finish()
-        h.frame("BACK_VERTICAL")
+        h.frame("FRONT_LEFT", 176.0)
         h.assertState("ALIGNED")
 
-    def test_left_right_mirror(self):
-        h = Harness(flip_mirror="left_right")
-        h.frame("BACK_VERTICAL")
+    def test_axis_turn_stops_inside_the_stop_window_then_verifies(self):
+        h = Harness()
+        h.frame("FRONT_UP", 60)
+        self.assertEqual(self.axis_turn_until(h, (55, 40, 25, 12, 9, 7.5, 5.5)), 5.5)  # stop_window_deg 6
+        h.finish("STOPPED")
+        h.frame("FRONT_LEFT", 2.0)  # coasted a little further: within tolerance
+        h.assertState("ALIGNED")
+
+    def test_axis_overshoot_beyond_tolerance_turns_back(self):
+        h = Harness()
+        h.frame("FRONT_LEFT", 30)
+        self.axis_turn_until(h, (20, 6))
+        h.finish("STOPPED")
+        h.frame("FRONT_LEFT", 170.0)  # overshot to -10 deg
+        self.assertEqual(h.motors.turns[-1], ("table", -1, 360.0))  # back the other (short) way
+
+    def test_cw_dir_sets_which_motor_direction_is_clockwise(self):
+        h = Harness(table_align={"cw_dir": -1})
+        h.frame("FRONT_LEFT", 35)
+        self.assertEqual(h.motors.turns, [("table", -1, 360.0)])
+        self.assertIn("to 0 deg", h.c.status_text)
+
+    def test_chip_on_the_wrong_side_gets_a_half_turn(self):
+        h = Harness()
+        h.frame("FRONT_RIGHT", 2)
+        self.assertEqual(h.motors.turns, [("table", 1, 360.0)])
+        # still near 0 at first: must not stop until the card has turned away and come back round
+        self.assertEqual(self.axis_turn_until(h, (2, 1, 178, 160, 120, 90, 60, 30, 10, 5)), 5)
+        h.finish("STOPPED")
+        h.frame("FRONT_LEFT", 1)
+        h.assertState("ALIGNED")
+
+    def test_small_correction_does_not_stop_at_once(self):
+        h = Harness()
+        h.frame("FRONT_LEFT", 7.0)  # outside tolerance 5 but already inside stop_window 6+
+        self.assertEqual(self.axis_turn_until(h, (7.0, 6.9, 5.0, 3.4)), 3.4)  # stops half way (3.5)
+
+    def test_lost_card_stops_the_axis_turn(self):
+        h = Harness()
+        h.frame("FRONT_LEFT", 60)
+        h.c.handle_event({"event": "ack", "id": 1}, h.t)
+        for _ in range(9):  # card_hold_frames 8
+            h.frame(card=False)
+        self.assertEqual(h.motors.stops, [1])
+
+    def test_horizontal_back_card_turns_vertical_then_flips_and_turns_chip_to_exit(self):
+        h = Harness()
+        h.frame("BACK_HORIZONTAL", 0)
+        self.assertEqual(h.motors.turns, [("table", -1, 360.0)])  # 0 deg is -90 from vertical
+        self.assertEqual(h.c.phase, "back_turn")
+        self.axis_turn_until(h, (20, 50, 80, 85), pose="BACK_HORIZONTAL")
+        h.finish("STOPPED")
+        h.frame("BACK_VERTICAL", 88)
+        self.assertEqual(h.motors.turns[-1], ("align", "pos", "hold"))  # hold again before the flip
+        h.finish()  # hold, then the chained flip and the plate coming back
+        self.assertEqual(h.motors.turns[-2:], [("flip", 1, 180.0), ("flip", -1, 180.0)])
+        h.frame("FRONT_UP", 88)  # flipped: chip visible
+        self.assertEqual(h.motors.turns[-1], ("align", "pos", "home"))  # release before the table turns
         h.finish()
-        h.frame("FRONT_RIGHT")
-        self.assertEqual(h.c.remembered, "FRONT_LEFT")
+        h.frame("FRONT_UP", 88)
+        self.assertEqual(h.motors.turns[-1], ("table", 1, 360.0))
+        self.axis_turn_until(h, (60, 30, 5))
+        h.finish("STOPPED")
+        h.frame("FRONT_LEFT", 2)
+        h.assertState("ALIGNED")
+        self.assertEqual(len(h.motors.turns), 6)  # turn, hold, flip, plate back, release, turn
+
+    def test_vertical_back_card_flips_without_a_table_turn(self):
+        h = Harness()
+        h.frame("BACK_VERTICAL", 92)
+        self.assertEqual(h.motors.turns, [("align", "pos", "hold")])
+        h.finish()
+        h.frame("FRONT_LEFT", 0)
+        h.finish()
+        h.frame("FRONT_LEFT", 0)
+        h.assertState("ALIGNED")
+        self.assertEqual(h.motors.turns, [("align", "pos", "hold"), ("flip", 1, 180.0), ("flip", -1, 180.0),
+                                          ("align", "pos", "home")])
+
+    def test_flip_that_shows_no_chip_is_an_error(self):
+        h = Harness()
+        h.frame("BACK_VERTICAL", 90)
+        h.finish()
+        h.frame("BACK_VERTICAL", 90)
+        self.assertEqual((h.c.state, h.c.reason), ("ERROR", "flip_showed_no_chip"))
 
     def test_interrupted_move_stops_the_sequence(self):
         # A flip cut short (host lost, kill switch, someone's STOP) leaves the plate half way:
@@ -247,88 +297,65 @@ class FlowTests(unittest.TestCase):
                 h.frame("FRONT_UP", dt=2.0)
                 self.assertEqual(len(h.motors.turns), turns)  # nothing else is sent
 
-    def test_flip_that_shows_no_chip_is_an_error(self):
-        h = Harness()
-        h.frame("BACK_VERTICAL")
-        h.finish()
-        h.frame("BACK_VERTICAL")
-        self.assertEqual((h.c.state, h.c.reason), ("ERROR", "flip_showed_no_chip"))
-
     def test_pre_steps_run_once_when_a_card_is_present(self):
-        h = Harness(pre_steps=[{"motor": "align", "pos": "hold"}, {"motor": "align", "pos": "home"},
-                               {"motor": "table", "deg": 360, "dir": 1}])
+        h = Harness(card_present_frames=5, pre_steps=[{"motor": "align", "pos": "hold"}, {"motor": "align", "pos": "home"},
+                                                       {"motor": "table", "deg": 360, "dir": 1}])
         for _ in range(4):
             h.frame("UNKNOWN")
         self.assertEqual(h.motors.turns, [])
-        h.frame("UNKNOWN")
+        h.frame("UNKNOWN")  # the card has been on the stage for card_present_frames: no pose needed
         self.assertEqual(h.motors.turns, [("align", "pos", "hold")])
         h.finish()
         self.assertEqual(h.motors.turns, [("align", "pos", "hold"), ("align", "pos", "home"), ("table", 1, 360.0)])
-        h.frame("FRONT_DOWN")
+        h.frame("FRONT_LEFT")
         h.assertState("ALIGNED")
+
+    def test_the_guide_aligns_any_card_whatever_it_shows(self):
+        for pose, angle in (("UNKNOWN", 40.0), ("BACK_VERTICAL", 90.0), ("FRONT_UP", 90.0)):
+            h = Harness(card_present_frames=3, pre_steps=[{"motor": "align", "pos": "hold"}])
+            for _ in range(3):
+                h.frame(pose, angle)
+            self.assertEqual(h.motors.turns, [("align", "pos", "hold")], pose)
+
+    def test_no_pose_after_the_first_steps_times_out(self):
+        h = Harness(pre_steps=[{"motor": "align", "pos": "hold"}])
+        for _ in range(5):
+            h.frame("FRONT_DOWN")
+        h.finish()  # the arm knocked the card away: no pose from now on
+        for _ in range(12):
+            h.frame("UNKNOWN", dt=1.0)
+        h.assertState("ERROR")
+        self.assertEqual(h.c.reason, "no_stable_pose")
+
+    def test_a_vision_pause_does_not_eat_the_pose_wait(self):
+        h = Harness(pre_steps=[{"motor": "align", "pos": "hold"}])
+        for _ in range(5):
+            h.frame("FRONT_DOWN")
+        h.finish()
+        h.t += 30.0  # vision paused for 30 s: no frames at all
+        h.c.vision_resumed(h.t)
+        h.frame("UNKNOWN")  # the first frames after resuming have no pose yet
+        h.assertState("WAIT_POSE")
 
     def test_failed_event_and_pose_timeout(self):
         h = Harness()
-        h.frame("FRONT_UP")
+        h.frame("FRONT_RIGHT")
         h.c.handle_event({"event": "failed", "id": 1, "reason": "no_ack"}, h.t)
         self.assertEqual((h.c.state, h.c.reason), ("ERROR", "motor_no_ack"))
         for _ in range(10):
             h.frame(card=False)
         h.assertState("WAIT_POSE")  # card removed -> ready for the next one
-        h.frame("FRONT_UP")
+        h.frame("FRONT_RIGHT")
         h.finish()
         h.frame("UNKNOWN", dt=11.0)
         self.assertEqual(h.c.reason, "no_stable_pose")
 
     def test_auto_off_during_move_stops_it(self):
         h = Harness()
-        h.frame("FRONT_LEFT")
+        h.frame("FRONT_RIGHT")
         h.c.set_enabled(False, h.t)
         self.assertEqual(h.motors.stops, [1])
         self.assertIsNone(h.c.move)
-
-    def test_lost_tracking_falls_back_to_nominal_time(self):
-        h = Harness()
-        h.frame("FRONT_RIGHT", 0.0)
-        h.c.handle_event({"event": "ack", "id": 1}, h.t)
-        h.frame(card=False, dt=3.0)
-        self.assertEqual(h.c.move["tracker"].mode, "open_loop")
-        h.frame(card=False, dt=4.5)  # arm 0.35 + nominal 7.0 s passed
-        self.assertEqual(h.motors.stops, [1])
-
-    def test_tracking_resumes_after_gap_using_measured_speed(self):
-        h = Harness()
-        h.frame("FRONT_RIGHT", 0.0)
-        h.c.handle_event({"event": "ack", "id": 1}, h.t)
-        start = h.t + 0.35
-        for k in range(1, 11):  # 20 deg/s
-            h.t = start + 0.1 * k
-            h.c.observe("UNKNOWN", True, 2.0 * k, h.t)
-        h.t += 3.0
-        h.c.observe("UNKNOWN", True, 80.0, h.t)  # 60 deg after a gap: more than one plausible step
-        self.assertAlmostEqual(h.c.move["tracker"].rotated, 80.0)
-
-
-class ClosedLoopSimulation(unittest.TestCase):
-    """Table speed varies (battery, load); the vision stop should still end near 90 deg."""
-
-    def simulate(self, speed, fps=10.0, latency=0.15, ramp=0.25):
-        h = Harness()
-        h.c.observe("FRONT_RIGHT", True, 0.0, 0.0)
-        ack, arm = 0.02, 0.35
-        h.c.handle_event({"event": "ack", "id": 1}, ack)
-        t = 0.0
-        while not h.motors.stops and t < 20:
-            t += 1 / fps
-            angle = max(0.0, t - latency - ack - arm) * speed
-            h.c.observe("UNKNOWN", True, angle % 180, t)
-        self.assertTrue(h.motors.stops)
-        return (t - ack - arm) * speed + speed * ramp / 2
-
-    def test_final_angle_close_to_90(self):
-        for speed in (10.0, 12.9, 16.0):
-            with self.subTest(speed=speed):
-                self.assertAlmostEqual(self.simulate(speed), 90.0, delta=6.0)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,8 @@ import cv2
 import numpy as np
 
 from cardvision.auto import AutoController, ManualVisionTurns, ServerMotors
+
+AUTO_LOG = "/tmp/mecapstone-auto.log"  # auto-mode debug trail on the Pi (appended, one JSON per line)
 from cardvision.config import load_config
 from cardvision.motors import (DEFAULT_CONFIG, CommandError, connect_verified, listen_address,
                                load_motor_config, parse_text_command)
@@ -43,6 +45,7 @@ from live_preview import POSE_HINTS, PreviewWriter
 HERE = Path(__file__).resolve().parent
 CONSOLE_TIMEOUT_S = 8.0  # no #ping for this long (console pings every 2 s): stop the motors
 CONSOLE_EXIT_S = 30.0    # still no #ping this much later: end the session and free the camera
+MOTOR_RETRY_S = 3.0      # motor server not connected: start/connect it again this often
 VISION_STALL_S = 1.0     # no processed frame for this long: camera-stopped turns are stopped
 OUT_LOCK = threading.Lock()
 
@@ -59,9 +62,10 @@ def encoder_command(ffmpeg: str, width: int, height: int, fps: float) -> list[st
     return [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
             "-f", "rawvideo", "-pixel_format", "bgr24", "-video_size", f"{width}x{height}",
             "-framerate", f"{fps:g}", "-i", "pipe:0",
+            "-vf", "scale=trunc(iw*3/8)*2:-2",  # stream at 3/4 size: lighter on a weak link (overlay uses source size)
             "-an", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-bf", "0",
             "-g", str(max(1, int(round(fps)))), "-pix_fmt", "yuv420p",
-            "-b:v", "2500k", "-maxrate", "2500k", "-bufsize", f"{int(2500 / max(fps, 1)) + 1}k",
+            "-b:v", "1500k", "-maxrate", "1500k", "-bufsize", f"{int(1500 / max(fps, 1)) + 1}k",
             "-x264-params", "repeat-headers=1:sliced-threads=1:rc-lookahead=0:sync-lookahead=0",
             "-flush_packets", "1", "-f", "h264", "pipe:1"]
 
@@ -108,7 +112,7 @@ def usb_camera_index() -> int | None:
     return None
 
 
-def open_camera(spec: str, width: int, height: int):
+def open_camera(spec: str, width: int, height: int, lens_position: float | None = None):
     from cardvision.sources import CameraSource, PiCameraSource, VideoSource
     if spec == "demo":
         return DemoCamera(width, height), "demo"
@@ -118,7 +122,8 @@ def open_camera(spec: str, width: int, height: int):
         try:
             from picamera2 import Picamera2
             if Picamera2.global_camera_info():
-                return PiCameraSource(width, height, low_latency=True, autofocus=True), "picamera"
+                return PiCameraSource(width, height, low_latency=True, autofocus=True,
+                                      lens_position=lens_position), "picamera"
         except ImportError:
             if spec == "picamera":
                 raise
@@ -206,8 +211,23 @@ class MotorBridge:
         self.sock = None
         self.address = listen_address(load_motor_config(), fake)
         self.lock = threading.Lock()
+        self.starting = threading.Lock()  # one start at a time: the retry thread and "#motors retry"
 
     def start(self) -> bool:
+        if not self.starting.acquire(blocking=False):
+            return False
+        try:
+            return self.sock is not None or self._start()
+        finally:
+            self.starting.release()
+
+    def keep_connected(self, stop: threading.Event) -> None:
+        """Arduino plugged in late, slow to boot, or its server gone: keep trying, no reconnect needed."""
+        while not stop.wait(MOTOR_RETRY_S):
+            if self.sock is None and self.start():
+                report("@S", {"arduino": {"ok": True}})
+
+    def _start(self) -> bool:
         import motorctl
         args = argparse.Namespace(config=DEFAULT_CONFIG, fake=self.fake, serial=self.serial, server=None)
         try:
@@ -371,15 +391,17 @@ def run(args) -> int:
     threading.Thread(target=deadman, daemon=True).start()
     report("@S", {"pi": {"ok": True, "host": socket.gethostname(), "python": sys.version.split()[0],
                          **pi_health()}})
-    if bridge is not None and bridge.start():
-        report("@S", {"arduino": {"ok": True}})
+    if bridge is not None:
+        if bridge.start():
+            report("@S", {"arduino": {"ok": True}})
+        threading.Thread(target=bridge.keep_connected, args=(stop,), daemon=True).start()
 
     source = None
     if args.camera == "none":
         report("@S", {"camera": {"ok": False, "error": "camera disabled (--camera none)"}})
     else:
         try:
-            source, camera_name = open_camera(args.camera, width, height)
+            source, camera_name = open_camera(args.camera, width, height, config["input"].get("lens_position"))
             report("@S", {"camera": {"ok": True, "name": camera_name}})
         except Exception as error:  # noqa: BLE001 - every camera failure is reported, motors keep working
             report("@S", {"camera": {"ok": False, "error": str(error)}})
@@ -438,7 +460,7 @@ def run(args) -> int:
                     ok, raw, index, stamp = camera["source"].read()
                     if not ok and args.camera.startswith("file:"):  # loop a test video
                         camera["source"].close()
-                        camera["source"], _ = open_camera(args.camera, width, height)
+                        camera["source"], _ = open_camera(args.camera, width, height, config["input"].get("lens_position"))
                         ok, raw, index, stamp = camera["source"].read()
                     if not ok:
                         report("@S", {"camera": {"ok": False, "error": "the camera stopped delivering frames"}})
@@ -450,9 +472,15 @@ def run(args) -> int:
             threading.Thread(target=capture, args=(first,), daemon=True).start()
 
     motors = controller = manual = None
+    auto_log = None
     if bridge is not None and source is not None and args.auto and "auto" in config:
+        # Debug trail of every auto decision and each change of what vision sees (one JSON per line).
+        auto_log = open(AUTO_LOG, "a", buffering=1, encoding="utf-8")
+        auto_log.write(json.dumps({"kind": "session_start", "wall": time.strftime("%Y-%m-%d %H:%M:%S")}) + "\n")
+
         def log_event(event):
             report("@E", event)
+            auto_log.write(json.dumps({"wall": time.strftime("%H:%M:%S"), **event}, default=str) + "\n")
             if event.get("kind") == "move_done" and event.get("rotated_deg") is not None:
                 motors.report({"id": event.get("id"), "motor": event["motor"], "target_deg": event["target_deg"],
                                "rotated_deg": event["rotated_deg"], "stop_reason": event["stop_reason"],
@@ -463,6 +491,7 @@ def run(args) -> int:
         manual = ManualVisionTurns(controller.cfg, motors, log_event)
 
     seq = 0
+    last_seen = None
     hold_frames = config["stability"].get("hold_frames", 0)
     last_card, missed = None, 0
     last_status = 0.0
@@ -478,6 +507,8 @@ def run(args) -> int:
                 # Resuming: frames from before the pause must not count as motion or as a held pose.
                 pipeline.reset()
                 last_card, missed, last_processed = None, 0, now
+                if controller is not None:
+                    controller.vision_resumed(now)
             vision_was_on = vision_on.is_set()
             if controller is not None:
                 # Motor events and timeouts every pass, not only on processed frames.
@@ -520,6 +551,14 @@ def run(args) -> int:
                     controller.observe(observation.stable_card_pose.value, observation.card_detected,
                                        observation.card_axis_angle_deg, taken)
                     manual.observe(observation.card_detected, observation.card_axis_angle_deg, taken)
+                    seen = (observation.stable_card_pose.value, observation.card_detected,
+                            None if observation.card_axis_angle_deg is None else round(observation.card_axis_angle_deg / 5) * 5,
+                            controller.status_text)
+                    if seen != last_seen:  # only changes: pose, card present, angle (5 deg steps), controller state
+                        last_seen = seen
+                        auto_log.write(json.dumps({"wall": time.strftime("%H:%M:%S"), "kind": "seen",
+                                                   "pose": seen[0], "card": seen[1],
+                                                   "angle": observation.card_axis_angle_deg, "auto": seen[3]}) + "\n")
                 control_text = (manual.status_text or controller.status_text) if controller is not None else None
                 data = overlay(observation, seq, taken, control_text, gripper_axis)
                 if data["card"] is not None:
@@ -534,9 +573,11 @@ def run(args) -> int:
                 window[:] = window[-4:]
                 t0, c0, p0 = window[0]
                 span = max(now - t0, 1e-6)
+                # No camera at all: leave the fps out, so the console keeps showing why (not just "0 fps").
+                measured = len(window) > 1 and source is not None
                 report("@S", {"pi": {"ok": True, **pi_health()},
-                              "camera_fps": round((stats["captured"] - c0) / span, 1) if len(window) > 1 else None,
-                              "vision_fps": round((stats["processed"] - p0) / span, 1) if len(window) > 1 else None,
+                              "camera_fps": round((stats["captured"] - c0) / span, 1) if measured else None,
+                              "vision_fps": round((stats["processed"] - p0) / span, 1) if measured else None,
                               "vision_ms": round(stats["vision_ms"], 1), "vision_enabled": vision_on.is_set(),
                               "encoder_dropped": writer.dropped if writer is not None else None,
                               "video": channel.mode})
@@ -554,6 +595,7 @@ def run(args) -> int:
         if motors is not None:
             motors.close()
         if bridge is not None:
+            stop.set()  # the retry thread must not start a server again after this
             bridge.close()
         if encoder is not None:
             try:

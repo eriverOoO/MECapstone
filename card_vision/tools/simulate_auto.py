@@ -1,7 +1,7 @@
 """Digital-twin video of the vision auto mode for several card landings (no hardware).
 
 The real control code runs unchanged: AutoController (decisions, camera stop) -> MotorBus
-(the motor_server's protocol layer) -> FakeArduino (CardMotors.ino v8 timing, interlocks and
+(the motor_server's protocol layer) -> FakeArduino (CardMotors.ino v9 timing, interlocks and
 kill switch). Only the camera is simulated: a small world model of the card on the gimbal
 (table yaw inside the flip roll) produces what the camera would report each frame -- pose,
 long-axis angle, or nothing while the card is edge-on.
@@ -235,8 +235,7 @@ class Renderer:
         d.text((732, 360), f"회전판 {table:+7.1f}°   뒤집기 {flip:6.1f}°   정렬 팔 {arm:5.0f}°",
                 font=self.small, fill=(255, 255, 255))
         d.text((732, 392), "팔 180° = 올림, 0° = 카드 잡음 · 뒤집기는 잡았을 때만", font=self.tiny, fill=(170, 170, 170))
-        state = f"{ctrl.state} · {ctrl.phase}" + (f" · 기억한 칩: {DIR_TEXT.get(ctrl.remembered, ctrl.remembered)}"
-                                                    if ctrl.remembered else "")
+        state = f"{ctrl.state} · {ctrl.phase}"
         d.text((732, 448), f"제어: {state}", font=self.mid, fill=(120, 220, 255))
         d.text((732, 478), ctrl.status_text[:52], font=self.tiny, fill=(200, 200, 200))
         for i, line in enumerate(log[-7:]):
@@ -255,14 +254,14 @@ def describe(event: dict) -> str | None:
         if event.get("move_kind") == "position":
             return f"정렬 팔 → {'잡기 0°' if event['pos'] == 'hold' else '올리기 180°'}"
         name = {"table": "회전판", "flip": "뒤집기"}.get(event["motor"], event["motor"])
-        how = "카메라 정지" if event.get("move_kind") == "vision" else "시간 정지"
+        how = "카메라 정지" if event.get("move_kind") in ("vision", "axis") else "시간 정지"
         return f"{name} {event['dir'] * event['deg']:+.0f}° 시작 ({how})"
     if kind == "stop_sent":
         return f"정지 명령: 카메라 측정 {event['rotated_deg']}°" if event.get("rotated_deg") is not None else None
     if kind == "move_done" and event.get("rotated_deg") is not None:
         return f"회전 끝: 측정 {event['rotated_deg']}° / 목표 {event['target_deg']:.0f}°"
     if kind == "chip_found":
-        return f"뒤집어 보니 칩 {DIR_TEXT[event['seen']]} → 원래 {DIR_TEXT[event['remembered']]}"
+        return f"뒤집은 뒤 칩 {DIR_TEXT[event['seen']]}"
     if kind == "aligned":
         return "정렬 완료"
     if kind == "error":

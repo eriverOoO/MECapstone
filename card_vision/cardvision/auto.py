@@ -7,12 +7,14 @@ width (cos of the angle), which is almost flat near 180 deg.
 
 Flow for one card (all moves go through motor_server, source "auto"):
   0. optional pre_steps (e.g. the align arm down and up)    -- once a card is present
-  front up:  FRONT_X  -> table turn until the chip points to target_pose
-                         (stopped by vision: the card's long-axis angle is tracked)
-  back up:   BACK_*   -> arm to hold -> flip 180 (timed) -> stable FRONT_X seen from the other side
-                      -> remember where the chip is once flipped back (mirror of X)
-                      -> flip back (timed) -> arm to home -> table turn for the remembered pose
-                         (vision stop; the card outline is visible on either side)
+  Table turns are camera-stopped: the table turns (the short way) until the card's axis
+  angle is within table_align.tolerance_deg of the target axis, then the angle is checked again.
+  front up:  turn to 0 deg (horizontal) -> chip on target_pose side: ALIGNED
+                                        -> chip on the other side: half turn (away from 0, back to 0)
+  back up:   turn to 90 deg (vertical) -> arm to hold -> flip +180 -> plate back -180
+                                       -> arm to home -> now front up: as above
+  The flip plate stops at its end switches (firmware); a flip that ends without reaching
+  its switch (time cap) is an error.
 The firmware refuses a flip unless the arm holds the card, and a table turn unless the arm is up.
 Steps chained without a decision in between (hold -> flip) run after settle_seconds;
 before every decision: wait settle_seconds, reset the pose filter, and use new frames only.
@@ -28,12 +30,13 @@ from typing import Callable, Protocol
 
 WATCH_INTERVAL_S = 0.3  # "watching" to motor_server at most this often (it stops turns after 1.5 s without)
 POSES = ("FRONT_UP", "FRONT_DOWN", "FRONT_LEFT", "FRONT_RIGHT", "BACK_VERTICAL", "BACK_HORIZONTAL")
-MIRRORS = {"up_down": {"FRONT_UP": "FRONT_DOWN", "FRONT_DOWN": "FRONT_UP"},
-           "left_right": {"FRONT_LEFT": "FRONT_RIGHT", "FRONT_RIGHT": "FRONT_LEFT"}}
 DEFAULTS = {"limit_factor": 1.4, "stop_lead_deg": 4.0, "max_frame_step_deg": 45.0,
             "max_tracking_gap_seconds": 0.6, "arm_seconds": 0.35, "settle_seconds": 0.6,
             "pose_timeout_seconds": 10.0, "max_moves": 12, "card_gone_frames": 10,
-            "card_hold_frames": 8, "card_present_frames": 5, "done_margin_seconds": 3.0}
+            "card_hold_frames": 8, "card_present_frames": 5, "done_margin_seconds": 3.0,
+            "flip_limit_factor": 1.5}
+FLIP_OUT_DIR = 1  # firmware: flip dir 1 runs to the flipped end switch, -1 back to the flat one
+OPPOSITE = {"FRONT_LEFT": "FRONT_RIGHT", "FRONT_RIGHT": "FRONT_LEFT"}
 
 
 class Motors(Protocol):
@@ -47,23 +50,26 @@ def parse_auto_settings(raw: dict) -> dict:
     cfg = dict(raw)
     for key, value in DEFAULTS.items():
         cfg[key] = type(value)(cfg.get(key, value))
-    if cfg.get("target_pose") not in POSES or cfg["target_pose"].startswith("BACK"):
-        raise ValueError("auto.target_pose must be a FRONT_* pose")
-    moves = {}
-    for pose, move in cfg.get("table_moves", {}).items():
-        if pose not in POSES or not pose.startswith("FRONT") or pose == cfg["target_pose"]:
-            raise ValueError(f"auto.table_moves: {pose} must be a FRONT_* pose other than the target")
-        moves[pose] = _move(move, f"auto.table_moves.{pose}")
-    missing = [p for p in POSES if p.startswith("FRONT") and p != cfg["target_pose"] and p not in moves]
-    if missing:
-        raise ValueError(f"auto.table_moves is missing {missing}")
-    cfg["table_moves"] = moves
+    if cfg.get("target_pose") not in OPPOSITE:
+        raise ValueError("auto.target_pose must be FRONT_LEFT or FRONT_RIGHT (the table aligns the card horizontal)")
+    align = cfg.get("table_align") or {}
+    cfg["table_align"] = {"cw_dir": int(align.get("cw_dir", 1)), "tolerance_deg": float(align.get("tolerance_deg", 5.0)),
+                          "stop_window_deg": float(align.get("stop_window_deg", 6.0)),
+                          "max_turn_deg": float(align.get("max_turn_deg", 360.0))}
+    align = cfg["table_align"]
+    if align["cw_dir"] not in (1, -1):
+        raise ValueError("auto.table_align.cw_dir must be 1 or -1")
+    if not 0 < align["tolerance_deg"] <= align["stop_window_deg"] < 45:
+        raise ValueError("auto.table_align: need 0 < tolerance_deg <= stop_window_deg < 45")
+    if not 90 <= align["max_turn_deg"] <= 720:
+        raise ValueError("auto.table_align.max_turn_deg must be in [90, 720]")
     flip = cfg.get("flip", {})
     cfg["flip"] = {**_move(flip, "auto.flip"), "return_dir": int(flip.get("return_dir", -int(flip.get("dir", 1))))}
-    if cfg["flip"]["return_dir"] not in (1, -1):
-        raise ValueError("auto.flip.return_dir must be 1 or -1")
-    if cfg.get("flip_mirror") not in MIRRORS:
-        raise ValueError(f"auto.flip_mirror must be one of {list(MIRRORS)}")
+    if cfg["flip"]["dir"] != FLIP_OUT_DIR or cfg["flip"]["return_dir"] != -FLIP_OUT_DIR:
+        raise ValueError(f"auto.flip: dir must be {FLIP_OUT_DIR} (toward the flipped end switch) "
+                         f"and return_dir {-FLIP_OUT_DIR}")
+    if not cfg["flip_limit_factor"] >= 1.0:
+        raise ValueError("auto.flip_limit_factor must be >= 1")
     cfg["pre_steps"] = [_step(step, "auto.pre_steps") for step in cfg.get("pre_steps") or []]
     cfg.setdefault("hold_position", "hold")
     cfg.setdefault("release_position", "home")
@@ -153,7 +159,7 @@ class VisionStop:
             if self.rotated_signed * self.expected_sign < -5.0:
                 self.stop_reason = "unexpected_rotation_direction"
                 return self.stop_reason
-            lead = min(lead, self.target / 3)
+        lead = min(lead, self.target / 3)  # a small correction turn must not stop before it starts
         if self.rotated >= self.target - lead:
             self.stop_reason = "vision_target"
             return self.stop_reason
@@ -197,7 +203,6 @@ class AutoController:
         self.phase = "start"
         self.pre_index = 0
         self.moves = 0
-        self.remembered: str | None = None
         self.queue: list[dict] = []  # steps to run back to back, without a new decision
         self.absent_frames = self.present_frames = 0
         self.last_angle: float | None = None
@@ -237,8 +242,11 @@ class AutoController:
                 return f"{self.phase}: {move['motor']} {move['tracker'].text}"
             if move["kind"] == "position":
                 return f"{self.phase}: {move['motor']} -> {move['pos']}"
-            return f"{self.phase}: {move['motor']} {move['deg']:.0f} deg (timed)"
-        extra = f" remembered={self.remembered}" if self.remembered else ""
+            if move["kind"] == "axis":
+                return f"{self.phase}: {move['motor']} to {move.get('axis_target', 0):.0f} deg (camera)"
+            how = "to end switch" if move["kind"] == "switch" else "timed"
+            return f"{self.phase}: {move['motor']} {move['deg']:.0f} deg ({how})"
+        extra = ""
         return f"{self.state} {self.phase} {self.reason}{extra}"
 
     def abort_camera_move(self, reason: str, now: float) -> None:
@@ -271,6 +279,8 @@ class AutoController:
         if self.state == "MOVING":
             if self.move["kind"] == "vision":
                 self._track(card_detected, axis_angle_deg, now)
+            elif self.move["kind"] == "axis":
+                self._track_axis(card_detected, axis_angle_deg, now)
             self.check_deadline(now)
             return
         if self.state == "SETTLING":
@@ -320,6 +330,10 @@ class AutoController:
             if outcome in ("ESTOP", "HOST_LOST") or (outcome == "STOPPED" and not move.get("stop_sent")):
                 self._fail(f"move_interrupted_{outcome.lower()}", now)
                 return
+            if move["kind"] == "switch" and outcome != "REACHED":
+                # the time cap came before the end switch: the plate stands somewhere in between
+                self._fail(f"flip_switch_not_reached_{str(outcome).lower()}", now)
+                return
             if move.get("stop_reason") == "unexpected_rotation_direction":
                 self._fail("check_table_direction_calibration", now)
                 return
@@ -359,71 +373,107 @@ class AutoController:
         direction = self.table_sign if correction > 0 else -self.table_sign
         self._start("vision", self.cfg["table_motor"], min(abs(correction), 90.0), direction, now)
 
+    def vision_resumed(self, now: float) -> None:
+        """Vision was paused: no frames came, so the wait for a pose starts again now."""
+        if self.wait_since is not None:
+            self.wait_since = now
+
     def _decide(self, pose: str | None, now: float) -> None:
         cfg = self.cfg
         if self.phase == "start" and self.pre_index < len(cfg["pre_steps"]):
+            # The guide aligns every card that lands on the stage, whatever side or angle it shows.
             if self.present_frames >= cfg["card_present_frames"]:
                 self.pre_index = len(cfg["pre_steps"])
                 self.queue = list(cfg["pre_steps"][1:])
                 self._run(cfg["pre_steps"][0], now)
             return
-        if self.phase != "start" and self.wait_since is not None and \
+        if self.wait_since is not None and \
                 now - self.wait_since > cfg["pose_timeout_seconds"]:
             self._fail("no_stable_pose", now)
             return
         if pose is None or pose == "UNKNOWN":
             return
+        if self.last_angle is None or self.absent_frames:
+            return  # a held angle is not a new reading
         back = pose.startswith("BACK")
-        if self.phase in ("start", "front"):
+        if self.phase in ("start", "front") and not back:
+            self.phase = "front"
+            if self._axis_turn(0.0, now):  # not horizontal (within tolerance) yet
+                return
             if pose == cfg["target_pose"]:
                 self._aligned(pose, now)
-            elif not back:
-                self.phase = "front"
-                self._table_turn(pose, now)
-            elif self.phase == "front":
-                self._fail("front_card_now_looks_like_back", now)
+            elif pose == OPPOSITE[cfg["target_pose"]]:
+                self._axis_turn(0.0, now, half=True)
             else:
-                self.phase = "back_peek"
-                flip = cfg["flip"]
-                self.queue = [{"kind": "timed", "motor": cfg["flip_motor"], "deg": flip["deg"], "dir": flip["dir"]}]
-                self._run({"kind": "position", "motor": cfg["arm_motor"], "pos": cfg["hold_position"]}, now)
-        elif self.phase == "back_peek":
+                self._fail(f"card_horizontal_but_pose_{pose.lower()}", now)
+        elif self.phase == "front":
+            self._fail("front_card_now_looks_like_back", now)
+        elif self.phase in ("start", "back_turn"):
+            if not back:
+                self._fail("back_card_now_looks_like_front", now)
+                return
+            # back: guide is up, turn the table until the card stands vertical, then hold and flip
+            self.phase = "back_turn"
+            if not self._axis_turn(90.0, now):
+                self._hold_and_flip(now)
+        elif self.phase == "back_flip":
             if back:
                 self._fail("flip_showed_no_chip", now)
                 return
-            self.remembered = MIRRORS[cfg["flip_mirror"]].get(pose, pose)
-            self._emit("chip_found", seen=pose, remembered=self.remembered, t=now)
-            self.phase = "back_return"
-            flip = cfg["flip"]
-            self.queue = [{"kind": "position", "motor": cfg["arm_motor"], "pos": cfg["release_position"]}]
-            self._start("timed", cfg["flip_motor"], flip["deg"], flip["return_dir"], now)
-        elif self.phase == "back_return":
-            if not back:
-                self._fail("flip_back_failed", now)
-            elif self.remembered == cfg["target_pose"]:
-                self._aligned(pose, now)
-            else:
-                self.phase = "back_rotate"
-                self._table_turn(self.remembered, now)
-        elif self.phase == "back_rotate":
-            if back:
-                self._aligned(pose, now)
-            else:
-                self._fail("front_after_back_rotation", now)
+            # flipped: the chip is visible now. Release the guide, then turn like a front card.
+            self._emit("chip_found", seen=pose, t=now)
+            self.phase = "front"
+            self._position(cfg["arm_motor"], cfg["release_position"], now)
+
+    def _axis_turn(self, target_axis: float, now: float, half: bool = False) -> bool:
+        """Turn the table until the card axis is near target_axis; False = already within tolerance.
+
+        half: the axis is already right but the chip points the wrong way -> turn away from the
+        target axis first (more than 45 deg), then stop when it comes back round to it (180 deg).
+        """
+        align = self.cfg["table_align"]
+        delta = wrap_axis_delta(self.last_angle - target_axis)
+        if not half and abs(delta) <= align["tolerance_deg"]:
+            return False
+        # the short way: clockwise lowers the angle the console shows (cw_dir = motor dir for clockwise)
+        clockwise = half or delta > 0
+        direction = align["cw_dir"] if clockwise else -align["cw_dir"]
+        self._emit("axis_turn", angle=round(self.last_angle, 1), target=target_axis, delta=round(delta, 1),
+                   way="cw" if clockwise else "ccw", half=half, t=now)
+        self._start("axis", self.cfg["table_motor"], align["max_turn_deg"], direction, now)
+        if self.move is not None:
+            # a small correction already starts inside stop_window_deg: stop it half way instead of at once
+            window = align["stop_window_deg"] if half else min(align["stop_window_deg"], abs(delta) / 2)
+            self.move.update(axis_target=target_axis, armed=not half, stop_window=window)
+        return True
+
+    def _track_axis(self, card_detected: bool, angle: float | None, now: float) -> None:
+        move = self.move
+        if move["stop_sent"]:
+            return
+        if not card_detected or angle is None:
+            if self.absent_frames > self.cfg["card_hold_frames"]:
+                self._stop_move("card_lost", now)
+            return
+        distance = abs(wrap_axis_delta(angle - move["axis_target"]))
+        if not move["armed"]:
+            move["armed"] = distance > 45.0  # half turn: wait until the card has left the target axis
+        elif distance <= move["stop_window"]:
+            # stop a little early: camera latency and the ramp-down carry it a few degrees further
+            self._stop_move("axis_reached", now)
+
+    def _hold_and_flip(self, now: float) -> None:
+        cfg = self.cfg
+        self.phase = "back_flip"
+        flip = cfg["flip"]
+        # flip the card over (+180), then bring the plate back (-180); each stops at its end switch
+        self.queue = [{"kind": "switch", "motor": cfg["flip_motor"], "deg": flip["deg"], "dir": flip["dir"]},
+                      {"kind": "switch", "motor": cfg["flip_motor"], "deg": flip["deg"], "dir": flip["return_dir"]}]
+        self._position(cfg["arm_motor"], cfg["hold_position"], now)
 
     def _aligned(self, pose: str, now: float) -> None:
         self.state, self.reason = "ALIGNED", pose
         self._emit("aligned", pose=pose, moves=self.moves, t=now)
-
-    def _table_turn(self, pose: str, now: float) -> None:
-        move = self.cfg["table_moves"][pose]
-        degrees = move["deg"]
-        if self.last_angle is not None:
-            # The card rarely lands square: turn by the nominal angle minus its measured skew,
-            # so it ends on the image axis instead of keeping the landing error.
-            skew = (self.last_angle + 45.0) % 90.0 - 45.0
-            degrees = max(1.0, degrees - move["dir"] * skew)
-        self._start("vision", self.cfg["table_motor"], degrees, move["dir"], now, pose=pose)
 
     def _run(self, step: dict, now: float) -> None:
         if step["kind"] == "position":
@@ -451,10 +501,12 @@ class AutoController:
         if self.moves >= self.cfg["max_moves"]:
             self._fail("max_moves_reached", now)
             return
-        factor = self.cfg["limit_factor"] if kind == "vision" else 1.0
+        # vision: hard limit behind the camera stop; switch: time cap behind the end switch
+        factor = {"vision": self.cfg["limit_factor"], "switch": self.cfg["flip_limit_factor"]}.get(kind, 1.0)
         try:
             # stop="vision" lets motor_server stop the turn itself if this camera process goes away
-            reply = self.motors.turn(motor, direction, degrees, factor, stop="vision" if kind == "vision" else "time")
+            camera = kind in ("vision", "axis")  # motor_server stops these itself if this process goes away
+            reply = self.motors.turn(motor, direction, degrees, factor, stop="vision" if camera else "time")
         except Exception as error:  # refused by the server or connection lost
             self._fail(f"turn_refused: {error}", now)
             return

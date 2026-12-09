@@ -9,6 +9,6 @@
   "motors": {
     "table": {"index": 0, "label": "회전판", "type": "continuous", "ms_per_rev": {"forward": 24000, "reverse": 24000}},
     "flip": {"index": 1, "label": "뒤집기", "type": "continuous", "ms_per_rev": {"forward": 6800, "reverse": 10400}},
-    "align": {"index": 2, "label": "정렬 팔", "type": "positional", "positions": {"home": 180, "hold": 0}, "step_ms": 15}
+    "align": {"index": 2, "label": "정렬 팔", "type": "positional", "positions": {"home": 180, "hold": 25}, "step_ms": 15}
   }
 }

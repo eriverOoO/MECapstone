@@ -33,9 +33,11 @@ VIEW_W, VIEW_H = 854, 480  # fits a 1080p screen with the motor panel below
 MAX_MESSAGE = 8 * 1024 * 1024  # a bigger length field means the stream is corrupt
 FROZEN_S = 2.0              # no new frame this long: tell the operator the picture is old
 OK, WARN, BAD, OFF = "#1a8f4c", "#c98a00", ERROR, "#8a9aa5"
-POSE_TEXT = {"FRONT_DOWN": "앞면 · 칩 아래 (목표)", "FRONT_UP": "앞면 · 칩 위", "FRONT_LEFT": "앞면 · 칩 왼쪽",
+TARGET_POSE = "FRONT_LEFT"  # = auto.target_pose in card_vision/config_turntable.yaml (chip toward the exit)
+POSE_TEXT = {"FRONT_DOWN": "앞면 · 칩 아래", "FRONT_UP": "앞면 · 칩 위", "FRONT_LEFT": "앞면 · 칩 왼쪽",
              "FRONT_RIGHT": "앞면 · 칩 오른쪽", "BACK_VERTICAL": "뒷면 · 세로", "BACK_HORIZONTAL": "뒷면 · 가로",
              "UNKNOWN": "판별 중"}
+POSE_TEXT[TARGET_POSE] += " (목표)"
 HINT_TEXT = {"Card outline missing": "카드 윤곽 없음", "Multiple outlines": "윤곽이 여러 개",
              "Check focus / glare": "초점·반사 확인", "Hold card still": "카드가 움직이는 중",
              "Chip detail too weak": "칩이 흐릿함", "Multiple chip candidates": "칩 후보 여러 개",
@@ -280,14 +282,21 @@ class RigPanel(Panel):
             message = json.loads(line)
         except ValueError:
             return
-        if message.get("reply") and "link" in message:
+        if message.get("reply") and "link" in message and not message.get("arduino_connected", True):
+            self.console.set_light("arduino", BAD, "USB 연결 끊김 · 다시 꽂으면 자동 재연결")
+        elif message.get("reply") and "link" in message:
             self.console.set_light("arduino", OK if not message.get("estop") else WARN,
                                    f"{message['link']}" + (" · 비상정지" if message.get("estop") else ""))
+        elif message.get("event") == "arduino":
+            if message.get("connected"):
+                self.console.set_light("arduino", WARN, "다시 연결됨: 정렬 팔 자동 home")
+            else:
+                self.console.set_light("arduino", BAD, "USB 연결 끊김 · 다시 꽂으면 자동 재연결")
         elif message.get("event") == "estop":
             self.console.set_light("arduino", WARN if message["on"] else OK,
                                    "비상정지 걸림" if message["on"] else "킬 해제됨")
         elif message.get("event") == "reboot":
-            self.console.set_light("arduino", WARN, "아두이노 재시작: 팔을 home으로 보낸 뒤 회전")
+            self.console.set_light("arduino", WARN, "아두이노 재시작: 정렬 팔 자동 home")
         elif message.get("event") == "disconnected":
             self.console.set_light("arduino", BAD, "모터 서버 연결 끊김")
 
@@ -602,12 +611,16 @@ class Console:
                            info.get("name", "") if info.get("ok") else f"없음: {info.get('error', '')[-90:]}")
         if "video_path" in message:
             self.video_path = message["video_path"]
-        if message.get("camera_fps") is not None:
+        if message.get("camera_fps") == 0:
+            self.set_light("camera", BAD, "프레임이 안 들어옴 (카메라 확인)")
+        elif message.get("camera_fps") is not None:
             self.set_light("camera", OK, f"{message['camera_fps']:.0f} fps · {self.video_path}"
                            + (f" · 늦은 프레임 {message['encoder_dropped']}개 버림" if message.get("encoder_dropped") else ""))
         if "vision_enabled" in message:
             if not message["vision_enabled"]:
                 self.set_light("vision", OFF, "꺼짐 (비전 처리 체크)")
+            elif message.get("vision_fps") == 0:
+                self.set_light("vision", WARN, "처리된 프레임 없음")
             elif message.get("vision_fps") is not None:
                 self.set_light("vision", OK, f"{message['vision_fps']:.0f} fps · {message.get('vision_ms', 0):.0f} ms/프레임")
         if "fatal" in message:
@@ -701,8 +714,8 @@ class Console:
             banner += f"   |   {data['control']}"
         canvas.create_rectangle(0, 0, VIEW_W, 30, fill="#14242b", outline="", tags="overlay")
         canvas.create_text(10, 15, anchor="w", text=banner, tags="overlay", font=("Malgun Gothic", 12, "bold"),
-                           fill="#888888" if stale else "#7dffa0" if pose == "FRONT_DOWN" else "#e1fffa")
-        self.pose_label.configure(text=text.replace("   ·   ", "\n"), foreground=OK if pose == "FRONT_DOWN" else INK)
+                           fill="#888888" if stale else "#7dffa0" if pose == TARGET_POSE else "#e1fffa")
+        self.pose_label.configure(text=text.replace("   ·   ", "\n"), foreground=OK if pose == TARGET_POSE else INK)
 
     def show_latency(self, session: Session) -> None:
         fps = max(0, len(self.shown_times) - 1) / 2

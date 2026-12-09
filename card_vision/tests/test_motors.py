@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest.mock import Mock
 
-from cardvision.motors import (CommandError, CommandServer, FakeArduino, MotorBus, MotorClient,
+from cardvision.motors import (CommandError, CommandServer, FakeArduino, MotorBus, MotorClient, SerialLink,
                                load_motor_config, parse_text_command)
 
 CFG = load_motor_config()  # the real motors.json: also checks that it is valid
@@ -61,11 +61,11 @@ class FakeArduinoTests(unittest.TestCase):
 
     def setUp(self):
         self.clock = Clock()
-        self.arduino = FakeArduino(3, self.clock)
+        self.arduino = FakeArduino(3, self.clock, hold_deg=0)  # raw protocol tests below use hold = 0
         home_arm(self.arduino, self.clock)
 
     def test_table_refused_while_the_arm_position_is_unknown(self):
-        fresh = FakeArduino(3, self.clock)  # just booted: the arm may be anywhere
+        fresh = FakeArduino(3, self.clock, hold_deg=0)  # just booted: the arm may be anywhere
         fresh.send("TURN 1 0 1 1000")
         self.assertEqual(fresh.poll(), ["NAK 1 NOT_RELEASED"])
         home_arm(fresh, self.clock, 2)
@@ -81,16 +81,13 @@ class FakeArduinoTests(unittest.TestCase):
         fresh.send("TURN 4 0 1 1000")
         self.assertEqual(fresh.poll(), ["ESTOP 1", "ESTOP 0", "NAK 4 NOT_RELEASED"])
 
-    def test_reboot_keeps_the_kill_latch_and_forgets_the_arm(self):
+    def test_reboot_clears_a_software_estop_and_forgets_the_arm(self):
         a = self.arduino
         a.send("ESTOP")
         a.reboot()
         a.send("PING")
-        self.assertEqual(a.poll(), ["ESTOP 1", "BOOT8 3 ESTOP 1", "READY8 3 ESTOP 1"])
-        self.clock.t += 0.2
-        a.send("RESET")
         a.send("TURN 1 0 1 1000")
-        self.assertEqual(a.poll(), ["ESTOP 0", "NAK 1 NOT_RELEASED"])
+        self.assertEqual(a.poll(), ["ESTOP 1", "BOOT9 3 ESTOP 0", "READY9 3 ESTOP 0", "NAK 1 NOT_RELEASED"])
 
     def test_timeout_reports_done_after_arm_ramp_and_settle(self):
         self.arduino.send("TURN 5 0 1 1000")
@@ -128,29 +125,55 @@ class FakeArduinoTests(unittest.TestCase):
         a.send("TURN 6 2 1 1000")
         self.assertEqual(a.poll(), ["NAK 6 TYPE"])  # the arm takes MOVE, not TURN
 
-    def test_interrupted_flip_locks_the_table_until_level(self):
-        a = self.arduino
+    def test_flip_stops_at_its_end_switches_and_the_table_needs_the_flat_one(self):
+        a = self.arduino  # 13 deg/s: 180 deg take about 13.8 s
         a.send("MOVE 2 2 0 15")  # hold the card
         self.clock.t += 0.7 + 180 * 0.015 + 0.5 + 0.01
         a.poll()
-        a.send("TURN 3 1 1 500")  # a flip that ends normally keeps the plate known
-        self.clock.t += 0.35 + 0.5 + 0.6 + 0.02
-        self.assertEqual(a.poll(), ["ACK 3", "DONE 3 1 TIMEOUT 500"])
+        a.send("TURN 3 1 -1 3000")  # already on the flat switch: no "finished" flip from a broken wire
+        self.assertEqual(a.poll(), ["NAK 3 AT_SWITCH"])
+        a.send("TURN 4 1 1 2000")  # cap before the flipped switch: TIMEOUT, plate stands in between
+        self.clock.t += 0.35 + 2.0 + 0.25 + 0.35 + 0.01
+        self.assertEqual(a.poll(), ["ACK 4", "DONE 4 1 TIMEOUT 2000"])
+        self.assertFalse(a.flip_level)
+        a.send("LEVEL")
+        self.assertEqual(a.poll(), ["LEVEL 0"])
+        a.send("TURN 5 1 1 20000")  # on to the flipped switch: stops there, before the cap
+        self.clock.t += 0.35 + 20.0
+        lines = a.poll()
+        self.assertEqual(lines[0], "ACK 5")
+        self.assertTrue(lines[1].startswith("DONE 5 1 REACHED "), lines)
+        self.assertLess(int(lines[1].split()[4]), 20000)
+        self.assertAlmostEqual(a.angle_now(1), 180.0)
+        a.send("TURN 6 1 -1 20000")  # back -180 to the flat switch
+        self.clock.t += 0.35 + 14.0 + 0.35 + 0.01
+        lines = a.poll()
+        self.assertTrue(lines[-1].startswith("DONE 6 1 REACHED "), lines)
+        self.assertAlmostEqual(a.angle_now(1), 0.0)
         self.assertTrue(a.flip_level)
-        a.send("TURN 4 1 1 3000")
-        self.assertEqual(a.poll(), ["ACK 4"])
-        self.clock.t += 1.0
-        a.send("STOP 4")  # cut short: the plate may be standing
-        self.clock.t += 1.0
-        self.assertTrue(a.poll()[0].startswith("DONE 4 1 STOPPED"))
-        a.send("MOVE 5 2 180 15")
+        a.send("MOVE 7 2 180 15")
         self.clock.t += 180 * 0.015 + 0.5 + 0.01
-        self.assertEqual(a.poll()[-1], "DONE 5 2 REACHED 3200 180")
-        a.send("TURN 6 0 1 1000")
-        self.assertEqual(a.poll(), ["NAK 6 FLIP_NOT_LEVEL"])
-        a.send("LEVEL")  # the operator looked and made it flat
-        a.send("TURN 7 0 1 1000")
-        self.assertEqual(a.poll(), ["LEVEL 1", "ACK 7"])
+        a.poll()
+        a.send("TURN 8 0 1 1000")
+        self.assertEqual(a.poll(), ["ACK 8"])
+
+    def test_switch_query_reports_both_end_switches(self):
+        a = self.arduino
+        a.send("SW")
+        self.assertEqual(a.poll(), ["SW 1 0"])  # plate flat
+        a.angles[1] = 180.0
+        a.send("SW")
+        self.assertEqual(a.poll(), ["SW 0 1"])
+        self.assertEqual(parse_text_command("sw"), {"cmd": "switches"})
+
+    def test_table_refuses_while_the_flip_plate_is_off_its_flat_switch(self):
+        a = self.arduino
+        a.angles[1] = 40.0  # left standing (e.g. the board reset mid-flip)
+        a.send("MOVE 2 2 180 15")
+        self.clock.t += 0.7 + 0.5 + 0.01
+        a.poll()
+        a.send("TURN 3 0 1 1000")
+        self.assertEqual(a.poll(), ["NAK 3 FLIP_NOT_LEVEL"])
 
     def test_flip_turn_time_is_capped(self):
         a = self.arduino
@@ -160,6 +183,32 @@ class FakeArduinoTests(unittest.TestCase):
         a.send("TURN 3 1 1 20001")
         a.send("TURN 4 1 1 20000")
         self.assertEqual(a.poll(), ["NAK 3 ARGS", "ACK 4"])
+
+    def test_pins_are_reported_set_and_checked(self):
+        a = self.arduino
+        a.send("PINS")
+        a.send("PINS 9 10 11")
+        a.send("PINS 2 10 11")    # the kill switch pin
+        a.send("PINS 9 9 11")     # shared pin
+        a.send("PINS 9 10")       # one missing
+        self.assertEqual(a.poll(), ["PINS 8 6 7", "PINS 9 10 11", "PINS ERR ARGS", "PINS ERR ARGS", "PINS ERR ARGS"])
+        a.send("MOVE 1 2 0 15")
+        a.send("PINS 3 4 5")      # never while a motor moves
+        self.assertEqual(a.poll(), ["ACK 1", "PINS ERR BUSY"])
+
+    def test_arm_stopped_while_homing_is_not_taken_for_up(self):
+        a = self.arduino
+        a.send("MOVE 1 2 180 15")  # after boot the arm position is unknown: it homes first
+        self.clock.t += 0.3
+        a.send("STOP 1")
+        self.clock.t += 0.6
+        a.poll()
+        a.send("TURN 2 0 1 1000")
+        self.assertEqual(a.poll(), ["NAK 2 NOT_RELEASED"])
+
+    def test_pin_13_is_refused(self):
+        self.arduino.send("PINS 13 6 7")
+        self.assertEqual(self.arduino.poll(), ["PINS ERR ARGS"])
 
     def test_arm_stop_holds_where_it_is(self):
         a = self.arduino
@@ -178,7 +227,7 @@ class FakeArduinoTests(unittest.TestCase):
         a.send("TURN 2 0 1 1000")
         a.send("RESET")
         a.send("PING")
-        self.assertEqual(a.poll(), ["NAK 2 ESTOP", "NAK 0 ESTOP_ACTIVE", "READY8 3 ESTOP 1"])
+        self.assertEqual(a.poll(), ["NAK 2 ESTOP", "NAK 0 ESTOP_ACTIVE", "READY9 3 ESTOP 1"])
         a.press_kill(False)
         a.send("RESET")  # too soon: the switch must read closed for 100 ms
         self.clock.t += 0.2
@@ -273,11 +322,11 @@ class BusTests(unittest.TestCase):
         with self.assertRaises(CommandError):
             self.bus.move("align", "middle")
         move = self.bus.move("align", "hold")
-        self.assertEqual((move["angle"], move["nominal_ms"]), (0, 700 + 180 * 15 + 500))
+        self.assertEqual((move["angle"], move["nominal_ms"]), (25, 700 + 155 * 15 + 500))
         self.bus.poll()
         done = self.run_for(4.0)[0]
-        self.assertEqual((done["outcome"], done["angle"]), ("REACHED", 0))
-        self.assertEqual(self.bus.status()[2]["angle"], 0)
+        self.assertEqual((done["outcome"], done["angle"]), ("REACHED", 25))
+        self.assertEqual(self.bus.status()[2]["angle"], 25)
         flip = self.bus.turn("flip", 1, degrees=180)
         self.assertEqual(flip["nominal_ms"], 3400)
         self.assertEqual(self.bus.poll()[0]["event"], "ack")  # held: the flip is allowed
@@ -369,6 +418,27 @@ class BusTests(unittest.TestCase):
         bus.turn("table", 1, ms=1000)  # not busy any more
 
 
+class PinsBusTests(unittest.TestCase):
+    def test_unknown_arm_gets_the_longest_time_budget(self):
+        clock = Clock()
+        bus = MotorBus(FakeArduino(3, clock), CFG, clock)
+        # unknown arm going home: it may be stopped near 0 and step all the way up
+        self.assertGreaterEqual(bus.move("align", "home")["nominal_ms"], 180 * CFG["motors"]["align"]["step_ms"])
+
+    def test_setting_pins_forgets_the_arm_even_when_they_are_unchanged(self):
+        clock = Clock()
+        bus = MotorBus(FakeArduino(3, clock), CFG, clock)
+        bus.move("align", "home")
+        for _ in range(13):
+            clock.t += 0.1
+            bus.poll()
+        self.assertEqual(bus.arm_unknown(), [])
+        bus.set_pins([8, 6, 7])
+        clock.t += 0.1
+        bus.poll()
+        self.assertEqual(bus.arm_unknown(), ["align"])
+
+
 class TextCommandTests(unittest.TestCase):
     def test_parse(self):
         self.assertEqual(parse_text_command("turn table 180 +"),
@@ -377,6 +447,8 @@ class TextCommandTests(unittest.TestCase):
                          {"cmd": "turn", "motor": "flip", "ms": 5000.0, "dir": -1})
         self.assertEqual(parse_text_command("stop 3"), {"cmd": "stop", "id": 3})
         self.assertEqual(parse_text_command("auto on"), {"cmd": "auto", "on": True})
+        self.assertEqual(parse_text_command("pins"), {"cmd": "pins"})
+        self.assertEqual(parse_text_command("pins 9 10 11"), {"cmd": "pins", "pins": ["9", "10", "11"]})
         for bad in ("", "turn table x +", "turn table 90", "spin"):
             with self.subTest(bad=bad), self.assertRaises(CommandError):
                 parse_text_command(bad)
@@ -507,6 +579,20 @@ class ServerTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+    def test_pins_change_from_the_panel_and_bad_ones_are_refused(self):
+        reply = self.client.request({"cmd": "pins", "pins": {"table": 9, "flip": 10, "align": 11}})
+        self.assertTrue(reply["ok"])
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            rows = {row["name"]: row["pin"] for row in self.client.request({"cmd": "status"})["motors"]}
+            if rows["table"] == 9:
+                break
+            time.sleep(0.02)
+        self.assertEqual(rows, {"table": 9, "flip": 10, "align": 11})
+        for bad in ({"table": 1, "flip": 10, "align": 11}, {"table": 9, "flip": 10}):
+            with self.subTest(bad=bad):
+                self.assertFalse(self.client.request({"cmd": "pins", "pins": bad})["ok"])
+
 
 class CalibrationTests(unittest.TestCase):
     def make_server(self, config_path=None):
@@ -551,3 +637,109 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(parse_text_command("calibrate flip - 9500"),
                          {"cmd": "calibrate", "motor": "flip", "dir": -1, "ms_per_rev": 9500.0})
         self.assertEqual(parse_text_command("shutdown"), {"cmd": "shutdown"})
+
+
+class FakeSerial:
+    """Stands in for pyserial: one Uno on a USB cable that can be pulled and plugged back in."""
+
+    class SerialException(OSError):
+        pass
+
+    def __init__(self):
+        self.plugged, self.opened, self.port = True, [], None
+
+    def Serial(self, port, baud, **options):
+        if not self.plugged:
+            raise self.SerialException(f"could not open port {port}")
+        self.opened.append(port)
+        self.port = FakeSerialPort(self)
+        return self.port
+
+
+class FakeSerialPort:
+    def __init__(self, cable):
+        self.cable, self.inbox, self.lines = cable, b"BOOT9 3 ESTOP 0\n", []
+
+    @property
+    def in_waiting(self):
+        if not self.cable.plugged:
+            raise self.cable.SerialException("device disconnected")
+        return len(self.inbox)
+
+    def read(self, size):
+        data, self.inbox = self.inbox[:size], self.inbox[size:]
+        return data
+
+    def write(self, data):
+        if not self.cable.plugged:
+            raise self.cable.SerialException("write failed")
+        for line in data.decode("ascii").split():
+            self.lines.append(line)
+            if line == "PING":
+                self.inbox += b"READY9 3 ESTOP 0\n"
+            elif line == "PINS":
+                self.inbox += b"PINS 8 6 7\n"
+
+    def close(self):
+        pass
+
+
+class UsbReplugTests(unittest.TestCase):
+    """Pulling the Arduino's USB cable stops the rig; plugging it back in must just work again."""
+
+    def setUp(self):
+        self.cable = FakeSerial()
+        self.link = SerialLink("/dev/ttyACM0", find=lambda: "/dev/ttyACM1", serial_module=self.cable)
+        self.link.RETRY_S = 0.0
+        self.server = CommandServer(MotorBus(self.link, CFG), "127.0.0.1", 0)
+        self.addCleanup(self.server.close)
+
+    def poll_until(self, kind, seconds=2.0):
+        events, deadline = [], time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            self.server.poll(0)
+            for message in self.sent():
+                events.append(message)
+            if any(e.get("event") == kind for e in events):
+                return events
+            time.sleep(0.01)
+        self.fail(f"no {kind} event in {events}")
+
+    def sent(self):
+        events = self.captured[:]
+        self.captured.clear()
+        return events
+
+    def request(self, **message):
+        return self.server.handle(json.dumps(message))
+
+    def test_unplug_cancels_and_refuses_then_replug_reconnects(self):
+        self.captured = []
+        self.server.broadcast = self.captured.append
+        self.assertTrue(self.request(cmd="move", motor="align", pos="home")["ok"])
+        self.server.auto = True
+
+        self.cable.plugged = False
+        events = self.poll_until("arduino")
+        self.assertFalse(next(e for e in events if e.get("event") == "arduino")["connected"])
+        self.assertTrue(any(e.get("event") == "failed" and e["reason"] == "arduino_unplugged" for e in events))
+        self.assertFalse(self.server.auto)  # auto mode never resumes by itself
+        self.assertFalse(self.request(cmd="status")["arduino_connected"])
+        refused = self.request(cmd="move", motor="align", pos="home")
+        self.assertFalse(refused["ok"])
+        self.assertIn("USB", refused["error"])
+        self.assertFalse(self.request(cmd="auto", on=True)["ok"])
+
+        self.cable.plugged = True  # comes back under another name
+        events = self.poll_until("arduino")
+        self.assertTrue(any(e.get("event") == "reboot" for e in events))
+        self.assertEqual(self.cable.opened[-1], "/dev/ttyACM1")
+        self.assertTrue(self.request(cmd="status")["arduino_connected"])
+        # like after any reset: the arm position is unknown until it is sent home
+        self.assertFalse(self.request(cmd="turn", motor="table", deg=90, dir=1)["ok"])
+        self.assertTrue(self.request(cmd="move", motor="align", pos="home")["ok"])
+
+    def test_a_missing_board_at_start_is_still_an_error(self):
+        self.cable.plugged = False
+        with self.assertRaises(OSError):
+            SerialLink("/dev/ttyACM0", serial_module=self.cable)

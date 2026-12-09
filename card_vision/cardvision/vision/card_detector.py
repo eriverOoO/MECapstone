@@ -43,6 +43,15 @@ class CardDetector:
             if len(approx)!=4 or not cv2.isContourConvex(approx):
                 continue
             candidate=order_quad(approx)
+            limit=self.cfg.get("max_corner_deviation_deg")
+            if limit is not None:
+                # Seen from above, a card has square corners. A card half under a guide is cut
+                # along the guide into a slanted shape: it is not a whole card.
+                sides=np.roll(candidate,-1,axis=0)-candidate
+                back=np.roll(candidate,1,axis=0)-candidate
+                cosine=np.abs(np.sum(sides*back,axis=1))/np.maximum(1e-6,np.linalg.norm(sides,axis=1)*np.linalg.norm(back,axis=1))
+                if np.degrees(np.arcsin(np.clip(cosine.max(),0,1)))>limit:
+                    continue
             if (candidate[:,0].min()<3 or candidate[:,1].min()<3 or candidate[:,0].max()>x1-x0-4 or candidate[:,1].max()>y1-y0-4):
                 continue
             sides=np.linalg.norm(candidate-np.roll(candidate,-1,axis=0),axis=1)
@@ -122,6 +131,89 @@ class CardDetector:
             debug["card_method"] = "reflective_color_edges"
         return candidates
 
+    def _line_candidates(self, edges: np.ndarray, gray: np.ndarray, bounds: tuple) -> list:
+        """Card from straight edges when its outline does not close.
+
+        On the round turntable a card corner often touches the rim, so the card's outline
+        merges with the rim circle and never becomes a 4-corner contour. Its straight sides
+        are still there: pair parallel lines, pair them with a perpendicular pair of card
+        proportions, and keep the rectangle whose sides are on edges and whose inside differs
+        from its outside (grid lines or tape have the same brightness on both sides).
+        """
+        x0, y0, x1, y1 = bounds
+        height, width = edges.shape
+        frame_area = width * height
+        found = cv2.HoughLinesP(edges[y0:y1, x0:x1], 1, np.pi / 180, 40,
+                                minLineLength=max(20, .06 * min(width, height)), maxLineGap=8)
+        if found is None:
+            return []
+        segments = sorted((s[0].astype(np.float64) + [x0, y0, x0, y0] for s in found),
+                          key=lambda s: -np.hypot(s[2] - s[0], s[3] - s[1]))[:40]
+        lines = []  # (angle mod 180, unit normal, offset along the normal)
+        for xa, ya, xb, yb in segments:
+            angle = np.degrees(np.arctan2(yb - ya, xb - xa)) % 180
+            normal = np.array([-(yb - ya), xb - xa]) / max(1e-6, np.hypot(xb - xa, yb - ya))
+            lines.append((angle, normal, float(normal @ [xa, ya])))
+
+        def angle_gap(a, b):
+            return abs((a - b + 90) % 180 - 90)
+
+        pairs = []  # parallel lines a card side apart: (angle, normal, offset 1, offset 2)
+        for i, (ai, ni, oi) in enumerate(lines):
+            for aj, nj, oj in lines[i + 1:]:
+                if angle_gap(ai, aj) < 3:
+                    oj = oj if ni @ nj > 0 else -oj
+                    if abs(oi - oj) > 20:
+                        pairs.append((ai, ni, oi, oj))
+        dilated = cv2.dilate(edges, np.ones((5, 5), np.uint8))
+        best = None
+        for p, (ap, np_, op1, op2) in enumerate(pairs):
+            for aq, nq, oq1, oq2 in pairs[p + 1:]:
+                if abs(angle_gap(ap, aq) - 90) > 3:
+                    continue
+                long_side, short_side = sorted((abs(op1 - op2), abs(oq1 - oq2)), reverse=True)
+                error = abs(long_side / short_side - self.cfg["aspect_ratio"]) / self.cfg["aspect_ratio"]
+                if error > self.cfg["aspect_tolerance"] or not (
+                        self.cfg["min_area_fraction"] < long_side * short_side / frame_area < self.cfg["max_area_fraction"]):
+                    continue
+                corners = np.array([np.linalg.solve(np.array([np_, nq]), [a, b])
+                                    for a, b in ((op1, oq1), (op1, oq2), (op2, oq2), (op2, oq1))], np.float32)
+                if corners[:, 0].min() < x0 + 3 or corners[:, 1].min() < y0 + 3 or \
+                        corners[:, 0].max() > x1 - 4 or corners[:, 1].max() > y1 - 4:
+                    continue
+                support, contrast = self._side_evidence(corners, dilated, gray)
+                if support < .8 or contrast < .6:
+                    continue
+                score = float(.6 * (1 - error) + .4 * support)
+                if best is None or score > best[1]:
+                    best = (long_side * short_side, score, order_quad(corners))
+        return [best] if best is not None else []
+
+    @staticmethod
+    def _side_evidence(corners: np.ndarray, dilated: np.ndarray, gray: np.ndarray) -> tuple[float, float]:
+        """Fraction of the perimeter on edges, and with the same-signed brightness step across it."""
+        height, width = gray.shape
+        t = np.linspace(.05, .95, 24)[:, None]
+        ends = np.roll(corners, -1, axis=0)
+        points = (corners[:, None, :] + t[None] * (ends - corners)[:, None, :]).reshape(-1, 2)
+        inward = corners.mean(axis=0) - points
+        inward /= np.maximum(1e-6, np.linalg.norm(inward, axis=1, keepdims=True))
+        samples = np.rint(np.stack([points, points + 6 * inward, points - 6 * inward])).astype(int)
+        inside_frame = np.all((samples[..., 0] >= 0) & (samples[..., 0] < width) &
+                              (samples[..., 1] >= 0) & (samples[..., 1] < height), axis=0)
+        if not inside_frame.any():
+            return 0.0, 0.0
+        on, inner, outer = samples[0], samples[1], samples[2]
+        on_edge = dilated[on[inside_frame, 1], on[inside_frame, 0]] > 0
+        # A card is one object: its inside is brighter than its surroundings on every side (or
+        # darker on every side). A rectangle made of a card side, a wall edge and grid lines is not.
+        step = gray[inner[:, 1].clip(0, height - 1), inner[:, 0].clip(0, width - 1)].astype(int) -             gray[outer[:, 1].clip(0, height - 1), outer[:, 0].clip(0, width - 1)].astype(int)
+        side = np.arange(len(step)) // len(t)
+        sign = 1 if (step[inside_frame] > 12).sum() >= (step[inside_frame] < -12).sum() else -1
+        per_side = [(sign * step[(side == k) & inside_frame] > 12).mean() for k in range(4)
+                    if ((side == k) & inside_frame).any()]
+        return float(on_edge.mean()), float(min(per_side))
+
     def _reflective_candidates(self, frame: np.ndarray, gray: np.ndarray, bounds: tuple, debug: dict) -> list:
         """Separate dark cards and colored cards from a mostly neutral turntable."""
         x0, y0, x1, y1 = bounds
@@ -180,15 +272,20 @@ class CardDetector:
         elif reflective:
             # Keep the plain pass for dark card backs and recover pale borders
             # with local contrast. Both must still produce real closed quads.
-            candidates = self._edge_candidates(edges, bounds, frame, debug, approximation=.04)
+            approximation = self.cfg.get("edge_approximation", .04)
+            candidates = self._edge_candidates(edges, bounds, frame, debug, approximation=approximation)
             enhanced = cv2.createCLAHE(clipLimit=2., tileGridSize=(8, 8)).apply(gray)
             enhanced_edges = cv2.Canny(cv2.GaussianBlur(enhanced, (3, 3), 0), 12, 36)
             enhanced_edges = cv2.morphologyEx(enhanced_edges, cv2.MORPH_CLOSE, kernel)
             debug["enhanced_edges"] = enhanced_edges
             enhanced_debug = {}
             candidates.extend(self._edge_candidates(enhanced_edges, bounds, frame,
-                                                    enhanced_debug, approximation=.04))
+                                                    enhanced_debug, approximation=approximation))
             debug["enhanced_contours"] = enhanced_debug["contours"]
+            if not candidates:
+                candidates = self._line_candidates(edges, gray, bounds)
+                if candidates:
+                    debug["card_method"] = "reflective_lines"
         else:
             candidates = self._edge_candidates(edges, bounds, frame, debug)
         if not use_reference:
