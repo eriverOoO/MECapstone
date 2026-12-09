@@ -312,6 +312,13 @@ class AutoController:
                        rotated_deg=round(move["tracker"].rotated, 1) if move["tracker"] else None,
                        target_deg=move["deg"], t=now)
             self.move = None
+            outcome = event.get("outcome")
+            # A move that ended early (kill, host lost, someone else's STOP) leaves the mechanism
+            # somewhere in between: continuing the sequence from there could flip or turn the card
+            # past where it should be, so stop and let the operator look.
+            if outcome in ("ESTOP", "HOST_LOST") or (outcome == "STOPPED" and not move.get("stop_sent")):
+                self._fail(f"move_interrupted_{outcome.lower()}", now)
+                return
             if move.get("stop_reason") == "unexpected_rotation_direction":
                 self._fail("check_table_direction_calibration", now)
                 return

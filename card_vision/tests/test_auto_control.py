@@ -91,7 +91,7 @@ class FlowTests(unittest.TestCase):
         for angle in (85, 85, 85):
             h.frame(angle=angle)
         self.assertEqual(h.motors.turns[-1], ("table", 1, 5.0))
-        h.finish("STOPPED")
+        h.finish()  # no stop was sent for this one: it ends at its time limit
         for angle in (89, 90, 91):
             h.frame(angle=angle)
         h.assertState("ALIGNED")
@@ -220,7 +220,7 @@ class FlowTests(unittest.TestCase):
         h.frame("BACK_HORIZONTAL")
         self.assertEqual(h.motors.turns[-1], ("table", 1, 90.0))
         self.assertEqual(h.c.phase, "back_rotate")
-        h.finish("STOPPED")
+        h.finish()
         h.frame("BACK_VERTICAL")
         h.assertState("ALIGNED")
 
@@ -230,6 +230,22 @@ class FlowTests(unittest.TestCase):
         h.finish()
         h.frame("FRONT_RIGHT")
         self.assertEqual(h.c.remembered, "FRONT_LEFT")
+
+    def test_interrupted_move_stops_the_sequence(self):
+        # A flip cut short (host lost, kill switch, someone's STOP) leaves the plate half way:
+        # the flow must not carry on as if it had finished.
+        for outcome in ("HOST_LOST", "ESTOP", "STOPPED"):
+            with self.subTest(outcome=outcome):
+                h = Harness()
+                h.frame("BACK_VERTICAL")
+                self.assertEqual(h.c.state, "MOVING")
+                move_id = h.c.move["id"]
+                h.c.handle_event({"event": "ack", "id": move_id}, h.t)
+                h.c.handle_event({"event": "done", "id": move_id, "outcome": outcome, "run_ms": 1}, h.t)
+                self.assertEqual((h.c.state, h.c.reason), ("ERROR", f"move_interrupted_{outcome.lower()}"))
+                turns = len(h.motors.turns)
+                h.frame("FRONT_UP", dt=2.0)
+                self.assertEqual(len(h.motors.turns), turns)  # nothing else is sent
 
     def test_flip_that_shows_no_chip_is_an_error(self):
         h = Harness()

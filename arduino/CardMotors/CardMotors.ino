@@ -18,12 +18,14 @@
 //
 // Safety
 // - Kill switch (mandatory): normally-closed button between KILL_PIN and GND. Pressed, or a
-//   broken wire, reads HIGH -> every servo gets the neutral pulse and is detached at once,
+//   broken wire, reads HIGH -> the arm is detached at once, the continuous servos get the
+//   neutral (stop) pulse for KILL_NEUTRAL_MS and are then detached (a bare detach would cut the
+//   signal mid-pulse, and some servos keep their last command when the signal stops),
 //   motions end with DONE ... ESTOP, and all motion commands get NAK ESTOP until the switch
 //   is released AND the host sends RESET. The latch is stored in EEPROM, so a reset or power
 //   cycle of the board (e.g. reopening the serial port) does not clear it; only RESET does.
-//   Use a latching mushroom switch, and wire its second
-//   contact in series with the servo supply (UBEC +) so power is cut even if this code hangs.
+//   Use a latching mushroom switch, and wire its second contact in series with the servo
+//   supply (UBEC +): REQUIRED, it is the only stop that works when this code hangs or resets.
 // - Every TURN stops by itself at <max_ms>, even if the Pi goes silent.
 // - Heartbeat: after the first HB line, the host must send some line at least every
 //   HOST_TIMEOUT_MS. If it goes quiet (motor_server crashed, Pi hung, USB unplugged) every
@@ -53,6 +55,7 @@ constexpr unsigned long MIN_TURN_MS = 50;
 constexpr unsigned long MAX_TURN_MS = 60000;
 
 constexpr uint8_t KILL_PIN = 2;             // NC kill switch to GND (INPUT_PULLUP: HIGH = kill)
+constexpr unsigned long KILL_NEUTRAL_MS = 60; // neutral pulses (~3 frames) before a kill detaches
 constexpr unsigned long KILL_CLEAR_MS = 100; // switch must read closed this long before RESET works
 constexpr unsigned long HOST_TIMEOUT_MS = 1000; // host sends HB every 250 ms
 constexpr int LATCH_ADDR = 0;               // EEPROM byte: LATCH_ON = kill latched
@@ -90,6 +93,8 @@ Motion motions[MOTOR_COUNT];
 uint8_t armAngle = HOME_DEG;   // last commanded arm angle
 bool armKnown = false;         // false until the first MOVE (boot, after a kill)
 bool killLatched = false;
+bool killing = false;          // kill sent the neutral pulse; detach pending
+unsigned long killStarted = 0;
 bool heartbeatOn = false;      // set by the first HB line
 unsigned long lastHostMs = 0;
 unsigned long killClearSince = 0;
@@ -156,10 +161,18 @@ const __FlashStringHelper* stopOutcome(const Motion& motion, const __FlashString
 }
 
 // ----- kill switch ------------------------------------------------------------------------
+bool anyAttached() { return servos[0].attached() || servos[1].attached() || servos[2].attached(); }
+
 void kill() {
+  // 1) cut every output first (no serial output in between: a full TX buffer would block)
   for (uint8_t motor = 0; motor < MOTOR_COUNT; ++motor) {
-    if (!POSITIONAL[motor]) servos[motor].writeMicroseconds(NEUTRAL_US[motor]);
-    servos[motor].detach();
+    if (POSITIONAL[motor]) servos[motor].detach();
+    else if (servos[motor].attached()) servos[motor].writeMicroseconds(NEUTRAL_US[motor]);
+  }
+  killing = anyAttached();
+  killStarted = millis();
+  // 2) then report the motions that ended
+  for (uint8_t motor = 0; motor < MOTOR_COUNT; ++motor) {
     Motion& motion = motions[motor];
     if (motion.phase != Phase::Idle) {
       if (motion.phase == Phase::Running) motion.runMs = millis() - motion.runStarted;
@@ -174,15 +187,22 @@ void kill() {
   }
 }
 
+void finishKill() {
+  if (!killing || millis() - killStarted < KILL_NEUTRAL_MS) return;
+  for (uint8_t motor = 0; motor < MOTOR_COUNT; ++motor) servos[motor].detach();
+  killing = false;
+}
+
 void checkKill() {
   if (killInput()) {
     killClearSince = millis();
-    if (!killLatched || servos[0].attached() || servos[1].attached() || servos[2].attached()) kill();
+    if (!killLatched || (!killing && anyAttached())) kill();
   }
+  finishKill();
 }
 
 void reset() {
-  if (killInput() || millis() - killClearSince < KILL_CLEAR_MS) {
+  if (killing || killInput() || millis() - killClearSince < KILL_CLEAR_MS) {
     nak(0, F("ESTOP_ACTIVE"));
     return;
   }

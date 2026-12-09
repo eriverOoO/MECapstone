@@ -390,6 +390,24 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.wait_for("done", auto["turn"]["id"])["outcome"], "STOPPED")
         self.assertFalse(self.client.request({"cmd": "status"})["auto"])
 
+    def test_losing_the_camera_process_switches_auto_off(self):
+        camera = MotorClient(f"127.0.0.1:{self.server.port}")
+        self.assertTrue(camera.request({"cmd": "vision", "motors": ["table"]})["ok"])
+        self.assertTrue(camera.request({"cmd": "auto", "on": True})["auto"])
+        camera.close()  # crash or restart: it must not resume the sequence on its own when back
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and self.client.request({"cmd": "status"})["auto"]:
+            time.sleep(0.02)
+        self.assertFalse(self.client.request({"cmd": "status"})["auto"])
+
+    def test_host_lost_switches_auto_off(self):
+        self.server.auto = True
+        self.server.bus.poll = lambda: [{"event": "done", "id": 9, "motor": "flip", "outcome": "HOST_LOST"}]
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and self.server.auto:
+            time.sleep(0.02)
+        self.assertFalse(self.server.auto)
+
     def test_only_the_camera_process_sends_auto_moves(self):
         self.assertTrue(self.client.request({"cmd": "auto", "on": True})["auto"])
         auto = self.client.request({"cmd": "turn", "motor": "table", "deg": 90, "dir": 1, "source": "auto"})

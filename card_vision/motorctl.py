@@ -34,12 +34,29 @@ def server_address(args) -> str:
     return args.server or load_motor_config(args.config)["listen"]
 
 
+def check_server_kind(link: str, fake: bool, address: str) -> None:
+    """Refuse to drive a real board while the operator believes this is a simulation (or vice versa)."""
+    simulated = link == "simulation"
+    if fake and not simulated:
+        raise OSError(f"a motor server driving real hardware ({link}) is already running on {address}; "
+                      "stop it before starting a simulation")
+    if not fake and simulated:
+        raise OSError(f"a simulated motor server is already running on {address}; "
+                      "stop it before connecting the real Arduino")
+
+
 def ensure_server(args, address: str) -> None:
     try:
-        MotorClient(address, timeout=1.0).close()
-        return
+        client = MotorClient(address, timeout=1.0)
     except OSError:
-        pass
+        client = None
+    if client is not None:
+        try:
+            status = client.request({"cmd": "status"})
+        finally:
+            client.close()
+        check_server_kind(str(status.get("link", "")), bool(getattr(args, "fake", False)), address)
+        return
     log_path = Path(tempfile.gettempdir()) / "mecapstone-motor-server.log"
     command = [sys.executable, str(HERE / "motor_server.py"), "--config", str(args.config), "--listen", address]
     command += ["--fake"] if args.fake else ["--serial", args.serial]

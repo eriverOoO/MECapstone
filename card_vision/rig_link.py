@@ -43,6 +43,8 @@ from live_preview import POSE_HINTS, PreviewWriter
 
 HERE = Path(__file__).resolve().parent
 CONSOLE_TIMEOUT_S = 8.0  # no #ping for this long (console pings every 2 s): stop the motors
+CONSOLE_EXIT_S = 30.0    # still no #ping this much later: end the session and free the camera
+SEND_TIMEOUT_S = 2.0     # a direct video socket that accepts nothing for this long is dead
 OUT_LOCK = threading.Lock()
 
 
@@ -167,14 +169,21 @@ class Channel:
     def attach(self, writer, mode: str) -> None:
         self.out, self.mode = writer, mode
 
-    def send(self, kind: bytes, payload: bytes) -> None:
+    def send(self, kind: bytes, payload: bytes, wait: bool = True) -> bool:
+        """wait=False (overlays from the control loop): skip the message rather than queue behind
+        a video write that the network is holding up. Returns whether it was sent."""
         if self.out is None or self.broken.is_set():
-            return
+            return False
+        if not self.lock.acquire(blocking=wait):
+            return False
         try:
-            with self.lock:
-                self.out(kind + struct.pack(">I", len(payload)) + payload)
+            self.out(kind + struct.pack(">I", len(payload)) + payload)
+            return True
         except (OSError, ValueError):
             self.broken.set()
+            return False
+        finally:
+            self.lock.release()
 
 
 def open_video_channel(channel: Channel, stdin_says_stdout: threading.Event, wait_seconds: float) -> None:
@@ -210,9 +219,11 @@ def open_video_channel(channel: Channel, stdin_says_stdout: threading.Event, wai
         if wrong_peer or presented != token:
             connection.close()  # someone else on the network, or a stale console
             continue
-        connection.settimeout(None)
+        # A stalled network must end in an error, not an endless sendall. A small send buffer
+        # also keeps seconds of video from piling up in the kernel when the link slows down.
+        connection.settimeout(SEND_TIMEOUT_S)
         connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 64 * 1024)
         channel.attach(connection.sendall, "tcp")
         listener.close()
         report("@S", {"video": "tcp"})
@@ -280,15 +291,18 @@ class MotorBridge:
         except (CommandError, ValueError) as error:
             report("@M", {"reply": True, "ok": False, "error": str(error)})
             return
-        with self.lock:
+        error = None
+        with self.lock:  # the stdin thread and the deadman both send: keep lines whole
             sock = self.sock
+            if sock is not None:
+                try:
+                    sock.sendall((json.dumps(message) + "\n").encode("utf-8"))
+                except OSError as failure:
+                    error = str(failure)
         if sock is None:
             report("@M", {"reply": True, "ok": False, "error": "motor server is not connected (아두이노 확인)"})
-            return
-        try:
-            sock.sendall((json.dumps(message) + "\n").encode("utf-8"))
-        except OSError as error:
-            report("@M", {"reply": True, "ok": False, "error": str(error)})
+        elif error is not None:
+            report("@M", {"reply": True, "ok": False, "error": error})
 
     def close(self) -> None:
         with self.lock:
@@ -378,7 +392,27 @@ def run(args) -> int:
                 bridge.send(line)
         stop.set()  # the console closed the session
 
+    def deadman() -> None:
+        """Runs apart from the control loop: that loop writes to the network (overlays, status)
+        and can stall with it, which is exactly when the motors must stop."""
+        while not stop.wait(0.25):
+            last_ping = console["last_ping"]
+            if last_ping is None:
+                continue
+            silent = time.monotonic() - last_ping
+            if bridge is not None and not console["lost"] and silent > CONSOLE_TIMEOUT_S:
+                console["lost"] = True
+                bridge.send('{"cmd": "stop"}')  # stops every motion and switches auto off
+                report("@S", {"console_lost": True, "detail": "no #ping from the console: motors stopped"})
+            if silent > CONSOLE_EXIT_S:
+                stop.set()  # the console is gone: end the session so the camera is free again
+                if not finished.wait(5.0):
+                    os._exit(3)  # the control loop is stuck on a dead connection; motors already stopped
+                return
+
+    finished = threading.Event()
     threading.Thread(target=read_stdin, daemon=True).start()
+    threading.Thread(target=deadman, daemon=True).start()
     report("@S", {"pi": {"ok": True, "host": socket.gethostname(), "python": sys.version.split()[0],
                          **pi_health()}})
     if bridge is not None and bridge.start():
@@ -471,11 +505,6 @@ def run(args) -> int:
         while not stop.is_set() and not channel.broken.is_set():
             item = frames.take(0.25)
             now = time.monotonic()
-            last_ping = console["last_ping"]
-            if bridge is not None and last_ping is not None and not console["lost"] and                     now - last_ping > CONSOLE_TIMEOUT_S:
-                console["lost"] = True
-                bridge.send('{"cmd": "stop"}')  # stops every motion and switches auto off
-                report("@S", {"console_lost": True, "detail": "no #ping from the console: motors stopped"})
             if controller is not None:
                 # Motor events and timeouts every pass, not only on processed frames.
                 for event in motors.events(time.monotonic()):
@@ -510,7 +539,7 @@ def run(args) -> int:
                     missed += 1
                     if last_card is not None and missed <= hold_frames:
                         data.update(last_card, held=True)  # a missed detection: the card is still there
-                channel.send(b"O", json.dumps(data).encode())
+                channel.send(b"O", json.dumps(data).encode(), wait=False)
             if now - last_status >= 1.0:
                 window.append((now, stats["captured"], stats["processed"]))
                 window[:] = window[-4:]
@@ -549,6 +578,7 @@ def run(args) -> int:
                 encoder.kill()
         if camera["source"] is not None:
             camera["source"].close()
+        finished.set()
     return 0
 
 

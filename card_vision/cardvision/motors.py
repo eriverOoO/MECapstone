@@ -647,7 +647,9 @@ class CommandServer:
                     self._send(client, self.handle(line, client))
         for event in self.bus.poll():
             self.broadcast(event)
-            if (event.get("event") == "estop" and event["on"]) or event.get("event") == "reboot":
+            if ((event.get("event") == "estop" and event["on"]) or event.get("event") == "reboot"
+                    or (event.get("event") == "done" and event.get("outcome") == "HOST_LOST")):
+                # the mechanism may be stopped half way: the operator must look before auto resumes
                 self._set_auto(False)
 
     def handle(self, line: str, client: socket.socket | None = None) -> dict:
@@ -798,6 +800,8 @@ class CommandServer:
                 except (CommandError, OSError):
                     pass
         self.broadcast({"event": "vision", "motors": [], "reason": why})
+        # a restarted camera process must not pick the sequence up from "start" on its own
+        self._set_auto(False)
 
     def _set_auto(self, on: bool) -> None:
         if self.auto != on:
