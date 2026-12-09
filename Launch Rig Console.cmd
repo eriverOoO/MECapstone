@@ -1,5 +1,9 @@
 @echo off
 setlocal
+if exist "%~dp0card_vision\.venv\Scripts\pythonw.exe" (
+    start "" "%~dp0card_vision\.venv\Scripts\pythonw.exe" "%~dp0pi_connect\rig_console.py"
+    exit /b
+)
 if exist "C:\msys64\ucrt64\bin\pythonw.exe" (
     start "" "C:\msys64\ucrt64\bin\pythonw.exe" "%~dp0pi_connect\rig_console.py"
     exit /b
