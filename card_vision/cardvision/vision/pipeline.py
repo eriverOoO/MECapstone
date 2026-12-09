@@ -10,7 +10,8 @@ from .chip_position import expected_regions, position_confirmed
 from ..sources import read_image
 
 # Pose reasons that mean the card itself moved, so the pose hold must not bridge them.
-POSE_CHANGED_REASONS = frozenset({"card_off_axis", "chip_near_center", "degenerate_card"})
+# "motion_or_first_frame" is decided before the axis check, so it also covers a card being turned.
+POSE_CHANGED_REASONS = frozenset({"card_off_axis", "chip_near_center", "degenerate_card", "motion_or_first_frame"})
 
 
 class VisionPipeline:

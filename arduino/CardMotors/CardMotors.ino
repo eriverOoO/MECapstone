@@ -12,6 +12,7 @@
 //   STOP <id> / STOP                    ramp that motion / every motion down (normal stop)
 //        STOP <id> for a motion that is no longer running -> NAK <id> NOT_RUNNING
 //   ESTOP                               software kill: same as the kill switch (latched)
+//   LEVEL                               operator confirms the flip plate is flat -> LEVEL 1
 //   RESET                               clear the kill latch -> ESTOP 0 | NAK 0 ESTOP_ACTIVE
 //   anything else                       -> ERR_UNKNOWN
 // Unsolicited: ESTOP 1 when the kill switch or ESTOP command trips, ESTOP 0 after RESET.
@@ -36,6 +37,12 @@
 //   card (arm at HOLD_DEG, attached); the table turns only while the arm is known to be up
 //   (HOME_DEG) -- after boot or a kill its position is unknown, so send MOVE home first;
 //   the arm moves only while table and flip are idle.
+// - Flip plate: a flip that did not end normally (kill, host lost, STOP, board reset while it
+//   ran) may leave the plate standing. The table then refuses to turn (NAK FLIP_NOT_LEVEL)
+//   until a flip ends normally again or the operator sends LEVEL. Kept in EEPROM like the latch.
+//   The firmware cannot see the angle: a deliberate partial flip also ends "normally".
+// - A flip turn is capped at MAX_FLIP_MS (it holds the card; a wrong calibration must not
+//   spin it for a minute).
 #include <EEPROM.h>
 #include <Servo.h>
 #include <stdlib.h>
@@ -53,11 +60,14 @@ constexpr unsigned long NEUTRAL_MS = 350;   // neutral pulse before running and 
 constexpr unsigned long RAMP_MS = 250;      // linear speed ramp up and down; 0 disables it
 constexpr unsigned long MIN_TURN_MS = 50;
 constexpr unsigned long MAX_TURN_MS = 60000;
+constexpr unsigned long MAX_FLIP_MS = 20000;   // about two slow revolutions of the flip plate
 
 constexpr uint8_t KILL_PIN = 2;             // NC kill switch to GND (INPUT_PULLUP: HIGH = kill)
 constexpr unsigned long KILL_NEUTRAL_MS = 60; // neutral pulses (~3 frames) before a kill detaches
 constexpr unsigned long KILL_CLEAR_MS = 100; // switch must read closed this long before RESET works
 constexpr unsigned long HOST_TIMEOUT_MS = 1000; // host sends HB every 250 ms
+constexpr int FLIP_ADDR = 1;                // EEPROM byte: FLIP_TILTED = plate may be standing
+constexpr uint8_t FLIP_TILTED = 0x5A;
 constexpr int LATCH_ADDR = 0;               // EEPROM byte: LATCH_ON = kill latched
 constexpr uint8_t LATCH_ON = 0xA5;
 
@@ -93,6 +103,7 @@ Motion motions[MOTOR_COUNT];
 uint8_t armAngle = HOME_DEG;   // last commanded arm angle
 bool armKnown = false;         // false until the first MOVE (boot, after a kill)
 bool killLatched = false;
+bool flipLevel = true;         // false after a flip that did not end normally
 bool killing = false;          // kill sent the neutral pulse; detach pending
 unsigned long killStarted = 0;
 bool heartbeatOn = false;      // set by the first HB line
@@ -112,6 +123,11 @@ bool idle(uint8_t motor) { return motions[motor].phase == Phase::Idle; }
 bool armHolds() { return armKnown && armAngle == HOLD_DEG && idle(ARM) && servos[ARM].attached(); }
 bool armUp() { return idle(ARM) && armKnown && armAngle == HOME_DEG; }  // unknown is not up
 bool killInput() { return digitalRead(KILL_PIN) == HIGH; }
+
+void setFlipLevel(bool level) {
+  flipLevel = level;
+  EEPROM.update(FLIP_ADDR, level ? 0 : FLIP_TILTED);
+}
 
 void writeOffset(uint8_t motor, int offset) {
   const int pulse = NEUTRAL_US[motor] + motions[motor].dir * DIRECTION_SIGN[motor] * offset;
@@ -247,6 +263,15 @@ void beginTurn(long id, long motor, long dir, long limitMs) {
     nak(id, F("NOT_RELEASED"));
     return;
   }
+  if (motor == TABLE && !flipLevel) {
+    nak(id, F("FLIP_NOT_LEVEL"));
+    return;
+  }
+  if (motor == FLIP && limitMs > static_cast<long>(MAX_FLIP_MS)) {
+    nak(id, F("ARGS"));
+    return;
+  }
+  if (motor == FLIP) setFlipLevel(false);  // until it ends normally
   Motion& motion = motions[motor];
   motion.id = id;
   motion.dir = static_cast<int>(dir);
@@ -373,6 +398,11 @@ void handleCommand(char* command) {
     kill();
     return;
   }
+  if (strcmp(name, "LEVEL") == 0) {
+    if (idle(FLIP)) setFlipLevel(true);
+    Serial.println(flipLevel ? F("LEVEL 1") : F("LEVEL 0"));
+    return;
+  }
   if (strcmp(name, "RESET") == 0) {
     reset();
     return;
@@ -440,6 +470,7 @@ void updateContinuous(uint8_t motor) {
     case Phase::Settling:
       if (elapsed >= NEUTRAL_MS) {
         servos[motor].detach();
+        if (motor == FLIP && !motion.hostLost && !motion.stoppedByHost) setFlipLevel(true);
         done(motor, stopOutcome(motion, F("TIMEOUT")));
       }
       break;
@@ -483,6 +514,7 @@ void setup() {
   // never start live with the switch pressed, or with a kill that was not RESET before a reboot
   if (killInput() || EEPROM.read(LATCH_ADDR) == LATCH_ON) killLatched = true;
   if (killInput()) EEPROM.update(LATCH_ADDR, LATCH_ON);
+  flipLevel = EEPROM.read(FLIP_ADDR) != FLIP_TILTED;  // a reset in the middle of a flip stays tilted
   // tell the host the board restarted: its idea of motions and the arm angle is stale now
   Serial.print(F("BOOT8 "));
   Serial.print(MOTOR_COUNT);

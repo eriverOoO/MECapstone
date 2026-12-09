@@ -168,6 +168,9 @@ class Panel:
         self.kill_button.pack(side="left")
         self.reset_button = ttk.Button(kill, text="킬 해제", command=lambda: self.send("reset"))
         self.reset_button.pack(side="left", padx=8)
+        # After an interrupted flip the Arduino keeps the table locked until someone has looked.
+        self.level_button = ttk.Button(kill, text="뒤집기판 수평 확인", command=lambda: self.send("level"))
+        self.level_button.pack(side="left", padx=8)
         self.kill_label = ttk.Label(kill, text="", style="KillState.TLabel")
         self.kill_label.pack(side="left", padx=8)
 
@@ -544,6 +547,13 @@ class Panel:
             self.set_estop(bool(message.get("estop")))
             self.status.set("아두이노가 재시작됐습니다. 회전판을 돌리기 전에 팔을 home으로 보내세요.")
             self.write_log("아두이노 재시작: 진행 중이던 동작 취소, 팔 위치 모름")
+        elif event == "level":
+            if message.get("on"):
+                self.write_log("뒤집기판 수평 확인됨: 회전판을 다시 돌릴 수 있습니다")
+            else:
+                self.write_log("뒤집기판 수평 확인 거절: 뒤집기가 아직 동작 중")
+        elif event == "vision_stalled":
+            self.write_log("카메라 처리가 멈춰 카메라 정지 회전을 멈췄습니다")
         elif event == "reset_refused":
             self.status.set("킬스위치가 눌려 있습니다. 스위치를 먼저 풀고 '킬 해제'를 누르세요.")
             self.write_log("킬 해제 거절: 스위치가 아직 눌려 있음")
@@ -607,7 +617,8 @@ class Panel:
             for button in row["buttons"]:
                 button.state(["!disabled"] if manual and not busy else ["disabled"])
         self.auto_button.configure(text="자동 모드 끄기" if self.auto else "자동 모드 켜기")
-        for button in (self.auto_button, self.stop_all, self.restart_button, self.kill_button, self.reset_button):
+        for button in (self.auto_button, self.stop_all, self.restart_button, self.kill_button, self.reset_button,
+                       self.level_button):
             button.state(["!disabled"] if self.connected else ["disabled"])
         if self.estop:
             self.auto_button.state(["disabled"])

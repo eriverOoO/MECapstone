@@ -18,6 +18,7 @@ from collections import deque
 import glob
 import json
 import math
+import os
 from pathlib import Path
 import selectors
 import socket
@@ -29,6 +30,7 @@ READY = "READY8"
 BOOT = "BOOT8"           # unsolicited after an Arduino reset
 HEARTBEAT_S = 0.25        # MotorBus sends HB this often
 HOST_TIMEOUT_S = 1.0      # firmware stops every motion after this much host silence
+VISION_SILENT_S = 1.5     # no "watching" from the camera process this long: its camera-stopped turns stop
 DIRECTIONS = {1: "forward", -1: "reverse"}
 VISION_LIMIT_FACTOR = 1.4  # Arduino time limit of a camera-stopped turn, as a multiple of the calibrated time
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "motors.json"
@@ -46,7 +48,10 @@ NAK_TEXT = {
     "busy": "motor is busy",
     "type": "wrong command for this motor type",
     "args": "the Arduino rejected the arguments",
+    "flip_not_level": "the flip plate may be standing after an interrupted flip: "
+                      "make it flat, then confirm with 'level' (패널: 뒤집기판 수평 확인)",
 }
+FLIP_MAX_MS = 20000  # firmware MAX_FLIP_MS
 
 
 ARM_UNKNOWN = ("the align arm position is unknown (start, Arduino reset or kill): "
@@ -123,6 +128,7 @@ class FakeArduino:
         self.angles = [0.0] * motor_count  # continuous: simulated shaft angle, for display/tests
         self.arm_angle, self.arm_known, self.arm_attached = float(home_deg), False, False
         self.kill_pressed, self.latched, self.kill_clear_since = False, False, clock()
+        self.flip_level = True
         self.lock = threading.RLock()  # the simulated camera reads angles from another thread
         self.heartbeat_on, self.last_host = False, clock()
 
@@ -163,6 +169,10 @@ class FakeArduino:
             self.heartbeat_on = True
         elif name == "ESTOP":
             self._kill(now)
+        elif name == "LEVEL":
+            if self.turns[FLIP_INDEX] is None:
+                self.flip_level = True
+            self.out.append(f"LEVEL {int(self.flip_level)}")
         elif name == "RESET":
             if self.kill_pressed or now - self.kill_clear_since < 0.1:
                 self._nak(0, "ESTOP_ACTIVE")
@@ -198,6 +208,12 @@ class FakeArduino:
                 return self._nak(turn_id, "NOT_HELD")
             if motor == TABLE_INDEX and not self._arm_up():
                 return self._nak(turn_id, "NOT_RELEASED")
+            if motor == TABLE_INDEX and not self.flip_level:
+                return self._nak(turn_id, "FLIP_NOT_LEVEL")
+            if motor == FLIP_INDEX and b > FLIP_MAX_MS:
+                return self._nak(turn_id, "ARGS")
+            if motor == FLIP_INDEX:
+                self.flip_level = False
             self.turns[motor] = {"id": turn_id, "kind": "turn", "dir": a, "limit": b / 1000,
                                  "start": now, "stop": None, "host": False, "lost": False}
         else:
@@ -305,6 +321,8 @@ class FakeArduino:
                     self.angles[motor] += turn["dir"] * self._speed(motor, turn["dir"]) * (
                         run_ms / 1000 + (RAMP_MS / 2000 if run_ms else 0))
                     outcome = "HOST_LOST" if turn["lost"] else "STOPPED" if turn["host"] else "TIMEOUT"
+                    if motor == FLIP_INDEX and outcome == "TIMEOUT":
+                        self.flip_level = True
                     self.out.append(f"DONE {turn['id']} {motor} {outcome} {run_ms}")
                     self.turns[motor] = None
 
@@ -354,7 +372,10 @@ class SerialLink:
     def __init__(self, port: str, baud: int = 115200, *, handshake_seconds: float = 6.0):
         import serial  # pyserial; Raspberry Pi OS: sudo apt install python3-serial
         self.name = port
-        self.port = serial.Serial(port, baud, timeout=0, write_timeout=1)
+        # Linux lets a second process open the same tty (and reset the board via DTR): refuse that.
+        # Windows ports are exclusive already, and pyserial's flag is POSIX-only.
+        extra = {"exclusive": True} if os.name == "posix" else {}
+        self.port = serial.Serial(port, baud, timeout=0, write_timeout=1, **extra)
         self.buffer = ""
         self.estop_at_start = True
         deadline = time.monotonic() + handshake_seconds
@@ -462,6 +483,8 @@ class MotorBus:
         if not self.cfg["min_turn_ms"] <= limit <= self.cfg["max_turn_ms"]:
             raise CommandError(f"turn time {limit} ms is outside "
                                f"{self.cfg['min_turn_ms']}..{self.cfg['max_turn_ms']} ms")
+        if spec["index"] == FLIP_INDEX and limit > FLIP_MAX_MS:
+            raise CommandError(f"flip turns are capped at {FLIP_MAX_MS} ms (firmware); asked {limit} ms")
         turn = self._start(motor, f"TURN {{id}} {spec['index']} {direction} {limit}",
                            {"kind": "turn", "dir": direction, "deg": degrees, "nominal_ms": int(round(nominal)),
                             "limit_ms": limit, "deadline_ms": limit + ARM_MS + RAMP_MS + SETTLE_MS,
@@ -503,6 +526,10 @@ class MotorBus:
     def reset(self) -> None:
         self.link.send("RESET")
 
+    def level(self) -> None:
+        """Operator confirmed the flip plate is flat after an interrupted flip."""
+        self.link.send("LEVEL")
+
     def _fail(self, turn: dict, reason: str) -> dict:
         self.turns.pop(turn["id"], None)
         self.last[turn["motor"]] = {"id": turn["id"], "result": "failed", "reason": reason}
@@ -535,6 +562,10 @@ class MotorBus:
                 if parts[2] == "ESTOP_ACTIVE":
                     events.append({"event": "reset_refused", "detail": "release the kill switch first"})
                     continue
+                if parts[2] == "ESTOP" and not self.estop:
+                    # the "ESTOP 1" line was lost: the refusal still tells us the latch is on
+                    self.estop = True
+                    events.append({"event": "estop", "on": True})
                 turn_id = int(parts[1]) if parts[1].isdigit() else 0
                 turn = self.turns.get(turn_id) or next(
                     (t for t in sorted(self.turns.values(), key=lambda t: t["sent"]) if not t["acked"]), None)
@@ -558,6 +589,8 @@ class MotorBus:
                     for name in self.arm_angle:
                         self.arm_angle[name] = None  # the arm went limp
                 events.append({"event": "estop", "on": self.estop})
+            elif kind == "LEVEL" and len(parts) == 2 and parts[1] in ("0", "1"):
+                events.append({"event": "level", "on": parts[1] == "1"})
             elif kind == BOOT:
                 events.extend(self._rebooted(len(parts) == 4 and parts[3] == "1"))
             elif kind.startswith("READY"):
@@ -613,6 +646,7 @@ class CommandServer:
         self.config_path = Path(config_path) if config_path else None  # None: calibration not saved
         self.auto = False
         self.vision_client: socket.socket | None = None  # live_preview.py --motors, if running
+        self.vision_seen = 0.0  # bus clock of the last line from the vision client
         self.vision_motors: list[str] = []               # motors it can stop by camera
         self.vision_name = ""
         self.shutdown_requested = False
@@ -644,7 +678,10 @@ class CommandServer:
             *lines, self.clients[client] = self.clients[client].split("\n")
             for line in lines:
                 if line.strip():
+                    if client is self.vision_client:
+                        self.vision_seen = self.bus.clock()
                     self._send(client, self.handle(line, client))
+        self._check_vision_watch()
         for event in self.bus.poll():
             self.broadcast(event)
             if ((event.get("event") == "estop" and event["on"]) or event.get("event") == "reboot"
@@ -683,6 +720,8 @@ class CommandServer:
 
     def _dispatch(self, request: dict, client: socket.socket | None = None) -> dict:
         command = request.get("cmd")
+        if command == "watching":  # the camera process is alive and processing frames
+            return {}
         if command == "status":
             return {"motors": self.bus.status(), "auto": self.auto, "link": self.bus.link.describe(),
                     "estop": self.bus.estop,
@@ -718,6 +757,9 @@ class CommandServer:
             return {}
         if command == "reset":
             self.bus.reset()
+            return {}
+        if command == "level":
+            self.bus.level()
             return {}
         if command == "stop":
             turn_id = request.get("id")
@@ -789,6 +831,25 @@ class CommandServer:
         self.broadcast({"event": "calibrated", "motor": motor, "dir": direction, "ms_per_rev": value,
                         "saved": saved})
         return {"motors": self.bus.status(), "saved": saved}
+
+    def _check_vision_watch(self) -> None:
+        """A camera-stopped turn needs a camera process that is still processing frames. It says
+        so with "watching" lines; when they stop (camera or vision stalled, process frozen) the
+        turn is stopped here instead of running on to its time limit."""
+        if self.vision_client is None:
+            return
+        now = self.bus.clock()
+        for turn in list(self.bus.turns.values()):
+            if (turn.get("stop") == "vision" and turn["motor"] in self.vision_motors
+                    and not turn.get("watch_stopped")
+                    and now - max(self.vision_seen, turn["sent"]) > VISION_SILENT_S):
+                turn["watch_stopped"] = True
+                try:
+                    self.bus.stop(turn["id"])
+                except (CommandError, OSError):
+                    pass
+                self.broadcast({"event": "vision_stalled", "id": turn["id"], "motor": turn["motor"],
+                                "reason": "the camera process stopped reporting frames"})
 
     def _vision_gone(self, why: str) -> None:
         """The camera process left: stop its turns now instead of overshooting to the time limit."""
@@ -893,14 +954,14 @@ def parse_text_command(line: str) -> dict:
     """Human syntax used by motorctl.py, .bat files, and the panel.
 
     status | stop [ID] | auto on|off | turn MOTOR DEG +|- | vturn MOTOR DEG +|- | run MOTOR MS +|-
-    calibrate MOTOR +|- MS_PER_REV | shutdown | move MOTOR ANGLE|POSITION | estop | reset
+    calibrate MOTOR +|- MS_PER_REV | shutdown | move MOTOR ANGLE|POSITION | estop | reset | level
     vturn = turn stopped by the camera (needs live_preview.py --motors running)
     """
     words = line.split()
     if not words:
         raise CommandError("empty command")
     command = words[0].lower()
-    if command in ("status", "shutdown", "estop", "reset") and len(words) == 1:
+    if command in ("status", "shutdown", "estop", "reset", "level") and len(words) == 1:
         return {"cmd": command}
     if command == "move" and len(words) == 3:
         target = words[2]
@@ -929,5 +990,5 @@ def parse_text_command(line: str) -> dict:
             request["stop"] = "vision"
         return request
     raise CommandError("usage: status | stop [ID] | auto on|off | turn MOTOR DEG +|- | vturn MOTOR DEG +|- | "
-                       "run MOTOR MS +|- | move MOTOR ANGLE|home|hold | estop | reset | "
+                       "run MOTOR MS +|- | move MOTOR ANGLE|home|hold | estop | reset | level | "
                        "calibrate MOTOR +|- MS_PER_REV | shutdown")

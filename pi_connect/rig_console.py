@@ -31,6 +31,9 @@ from motor_panel import (ACCENT, BACKGROUND, ERROR, INK, MUTED, NEW_CONSOLE, NO_
 ROOT = Path(__file__).resolve().parents[1]
 CARD_VISION = ROOT / "card_vision"
 VIEW_W, VIEW_H = 854, 480  # fits a 1080p screen with the motor panel below
+VIDEO_ACK = b"K"            # rig_link.py accepted the direct video socket
+MAX_MESSAGE = 8 * 1024 * 1024  # a bigger length field means the stream is corrupt
+FROZEN_S = 2.0              # no new frame this long: tell the operator the picture is old
 OK, WARN, BAD, OFF = "#1a8f4c", "#c98a00", ERROR, "#8a9aa5"
 POSE_TEXT = {"FRONT_DOWN": "앞면 · 칩 아래 (목표)", "FRONT_UP": "앞면 · 칩 위", "FRONT_LEFT": "앞면 · 칩 왼쪽",
              "FRONT_RIGHT": "앞면 · 칩 오른쪽", "BACK_VERTICAL": "뒷면 · 세로", "BACK_HORIZONTAL": "뒷면 · 가로",
@@ -57,6 +60,7 @@ def ffmpeg_path() -> str:
 def project_python() -> tuple[str, dict]:
     """The interpreter card_vision/python.ps1 would use (OpenCV etc.), with its environment."""
     env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"  # pipes in UTF-8 like the Pi, not the Windows code page (Korean messages)
     venv = CARD_VISION / ".venv" / "Scripts" / "python.exe"
     if venv.is_file():
         return str(venv), env
@@ -95,6 +99,7 @@ class Session:
         self.ping_sent: dict[str, float] = {}
         self.rtt_ms = None
         self.closed = False
+        self.video_sock = None
         threading.Thread(target=self._read_lines, daemon=True).start()
 
     # lines on stderr: @S status, @M motor server, @E auto events, anything else diagnostics
@@ -133,7 +138,13 @@ class Session:
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
                 sock.sendall(offer["token"].encode("ascii") + b"\n")
+                # The Pi acknowledges an accepted socket; a rejected one (wrong address seen by the
+                # Pi, proxy in between) is closed without it, and the video must go over SSH instead.
+                if sock.recv(1) != VIDEO_ACK:
+                    sock.close()
+                    raise OSError("the Pi did not accept the direct connection")
                 sock.settimeout(None)
+                self.video_sock = sock
                 stream = sock.makefile("rb", buffering=0)
                 self.events.put(("status", {"video_path": "직접 연결 (TCP)"}))
             except OSError as error:
@@ -154,11 +165,20 @@ class Session:
         return bytes(data)
 
     def _read_video(self, stream) -> None:
+        try:
+            self._read_messages(stream)
+        except (OSError, ValueError) as error:
+            self.events.put(("log", f"영상 수신 오류: {error}"))
+        self.events.put(("status", {"video_path": "끊김"}))
+
+    def _read_messages(self, stream) -> None:
         while not self.closed:
             head = self._read_exact(stream, 5)
             if head is None:
                 break
             kind, size = head[:1], struct.unpack(">I", head[1:])[0]
+            if kind not in (b"V", b"O", b"H") or size > MAX_MESSAGE:
+                raise ValueError(f"corrupt video stream (kind {kind!r}, {size} bytes)")
             payload = self._read_exact(stream, size)
             if payload is None:
                 break
@@ -170,12 +190,16 @@ class Session:
                     except OSError:
                         break
             elif kind == b"O":
-                self.overlay = (json.loads(payload), time.monotonic())
+                try:
+                    self.overlay = (json.loads(payload), time.monotonic())
+                except ValueError:
+                    continue  # one bad overlay: keep the video
             elif kind == b"H":
                 header = json.loads(payload)
                 self.frame_size = (header["width"], header["height"])
+                if self.decoder is not None and self.decoder.poll() is None:
+                    self.decoder.kill()  # a new stream: never leave the old decoder running
                 self._start_decoder()
-        self.events.put(("status", {"video_path": "끊김"}))
 
     def _start_decoder(self) -> None:
         try:
@@ -225,6 +249,12 @@ class Session:
             self.process.terminate()
         if self.decoder is not None and self.decoder.poll() is None:
             self.decoder.kill()
+        if self.video_sock is not None:
+            try:
+                self.video_sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.video_sock.close()
 
 
 class MotorPort:
@@ -315,6 +345,7 @@ class Console:
         self.status = tk.StringVar(root, value="연결을 누르세요.")
         self.video_path = "-"
         self.last_frame_shown = 0.0
+        self.frozen_reported = False
         self.shown_times = []
         self.retry_console = False
         self.lights = {}
@@ -539,6 +570,14 @@ class Console:
     # ----- incoming ----------------------------------------------------------------------
     def pump(self) -> None:
         try:
+            self._pump()
+        except Exception as error:  # noqa: BLE001 - one bad message must not stop all later updates
+            self.panel.write_log(f"콘솔 오류: {type(error).__name__}: {error}")
+        finally:
+            self.root.after(50, self.pump)
+
+    def _pump(self) -> None:
+        try:
             while True:
                 kind, payload = self.events.get_nowait()
                 if kind == "motor":
@@ -553,7 +592,6 @@ class Console:
                     self.on_ended(payload)
         except queue.Empty:
             pass
-        self.root.after(50, self.pump)
 
     def on_ended(self, session: Session) -> None:
         if session is not self.session:
@@ -613,6 +651,14 @@ class Console:
 
     # ----- video -------------------------------------------------------------------------
     def tick(self) -> None:
+        try:
+            self._tick()
+        except Exception as error:  # noqa: BLE001 - keep drawing later frames
+            self.panel.write_log(f"화면 오류: {type(error).__name__}: {error}")
+        finally:
+            self.root.after(8, self.tick)
+
+    def _tick(self) -> None:
         session = self.session
         if session is not None and session.frame is not None and session.frame[1] > self.last_frame_shown:
             frame, arrived = session.frame
@@ -624,7 +670,11 @@ class Console:
             self.shown_times = [t for t in self.shown_times if now - t < 2] + [now]
             self.draw_overlay(session)
             self.show_latency(session)
-        self.root.after(8, self.tick)
+            self.frozen_reported = False
+        elif (session is not None and session.frame is not None and not self.frozen_reported
+              and time.monotonic() - session.frame[1] > FROZEN_S):
+            self.frozen_reported = True  # the picture on screen is old: say so instead of looking live
+            self.panel.write_log(f"영상이 {FROZEN_S:.0f}초 넘게 멈췄습니다 (네트워크 또는 Pi 확인)")
 
     def draw_overlay(self, session: Session) -> None:
         canvas = self.canvases[0]

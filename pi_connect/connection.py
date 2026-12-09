@@ -81,6 +81,10 @@ class Target:
             host = host[1:-1]
         try:
             ipaddress.ip_address(host)
+            # Python accepts any text as an IPv6 scope ("fe80::1%<anything>"); the host goes into
+            # ssh and cmd.exe command lines, so only an interface name or number may follow '%'.
+            if "%" in host and not re.fullmatch(r"[^%]+%[A-Za-z0-9_.-]{1,32}", host):
+                raise ValueError("라즈베리파이의 IP 주소 또는 호스트 이름을 입력하세요.")
         except ValueError:
             labels = host.removesuffix(".").split(".")
             valid_label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"

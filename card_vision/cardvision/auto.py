@@ -26,6 +26,7 @@ import math
 from collections import deque
 from typing import Callable, Protocol
 
+WATCH_INTERVAL_S = 0.3  # "watching" to motor_server at most this often (it stops turns after 1.5 s without)
 POSES = ("FRONT_UP", "FRONT_DOWN", "FRONT_LEFT", "FRONT_RIGHT", "BACK_VERTICAL", "BACK_HORIZONTAL")
 MIRRORS = {"up_down": {"FRONT_UP": "FRONT_DOWN", "FRONT_DOWN": "FRONT_UP"},
            "left_right": {"FRONT_LEFT": "FRONT_RIGHT", "FRONT_RIGHT": "FRONT_LEFT"}}
@@ -582,6 +583,7 @@ class ServerMotors:
         self.client = None
         self.next_try = 0.0
         self.attempt = None  # background connection attempt: thread and its result
+        self.last_watch = 0.0
 
 
     def _drop(self, now: float) -> None:
@@ -659,6 +661,18 @@ class ServerMotors:
             self.client.request({"cmd": "stop", "id": turn_id})
         except (OSError, ValueError):
             self._drop(time.monotonic())
+
+    def watching(self, now: float | None = None) -> None:
+        """Call after each processed frame: tells the server this process still watches the
+        table, so its camera-stopped turns may keep running (no reply is awaited)."""
+        now = time.monotonic() if now is None else now
+        if self.client is None or now - self.last_watch < WATCH_INTERVAL_S:
+            return
+        self.last_watch = now
+        try:
+            self.client.sock.sendall(b'{"cmd": "watching"}\n')
+        except OSError:
+            self._drop(now)
 
     def report(self, result: dict) -> None:
         """Send a camera-measured result to the server, which relays it to the panel."""

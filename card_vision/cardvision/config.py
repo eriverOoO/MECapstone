@@ -31,6 +31,9 @@ def load_config(path: str | Path = DEFAULT_PATH) -> dict:
                 not all(isinstance(row, list) and len(row) == 3 and
                         all(isinstance(v, (int, float)) and math.isfinite(v) for v in row) for row in homography)):
             raise ValueError("input.stage_homography must be null or a 3x3 list (tools/calibrate_stage.py)")
+        (a, b, c), (d, e, f), (g, h, i) = homography
+        if abs(a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)) < 1e-12:
+            raise ValueError("input.stage_homography is singular; re-run tools/calibrate_stage.py")
     recognition=cfg.setdefault("recognition",{})
     if not isinstance(recognition,dict) or not isinstance(recognition.setdefault("enabled",False),bool):
         raise ValueError("recognition.enabled must be boolean")

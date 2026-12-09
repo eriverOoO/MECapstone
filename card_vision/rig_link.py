@@ -45,6 +45,8 @@ HERE = Path(__file__).resolve().parent
 CONSOLE_TIMEOUT_S = 8.0  # no #ping for this long (console pings every 2 s): stop the motors
 CONSOLE_EXIT_S = 30.0    # still no #ping this much later: end the session and free the camera
 SEND_TIMEOUT_S = 2.0     # a direct video socket that accepts nothing for this long is dead
+VIDEO_ACK = b"K"         # sent once the direct video socket is accepted, before any frame
+VISION_STALL_S = 1.0     # no processed frame for this long: camera-stopped turns are stopped
 OUT_LOCK = threading.Lock()
 
 
@@ -210,14 +212,21 @@ def open_video_channel(channel: Channel, stdin_says_stdout: threading.Event, wai
         except OSError:
             break
         peer = address[0].removeprefix("::ffff:")
-        connection.settimeout(2.0)
+        if peer != client_ip.removeprefix("::ffff:") and client_ip not in ("127.0.0.1", "::1"):
+            connection.close()  # someone else on the network: do not even wait for it to talk
+            continue
+        connection.settimeout(1.0)
         try:
             presented = connection.recv(64).decode("ascii", "replace").strip()
         except OSError:
             presented = ""
-        wrong_peer = peer != client_ip.removeprefix("::ffff:") and client_ip not in ("127.0.0.1", "::1")
-        if wrong_peer or presented != token:
-            connection.close()  # someone else on the network, or a stale console
+        if presented != token:
+            connection.close()  # a stale console
+            continue
+        try:
+            connection.sendall(VIDEO_ACK)  # the console switches to stdout if this never arrives
+        except OSError:
+            connection.close()
             continue
         # A stalled network must end in an error, not an endless sendall. A small send buffer
         # also keeps seconds of video from piling up in the kernel when the link slows down.
@@ -459,10 +468,19 @@ def run(args) -> int:
                 while True:
                     chunk = encoder.stdout.read1(65536)
                     if not chunk:
+                        if not stop.is_set():
+                            report("@S", {"camera": {"ok": False, "error": "the video encoder (ffmpeg) stopped"}})
                         return
                     channel.send(b"V", chunk)
 
             def capture(item) -> None:
+                try:
+                    capture_frames(item)
+                except Exception as error:  # noqa: BLE001 - a dead capture thread must not look like a frozen camera
+                    report("@S", {"camera": {"ok": False, "error": f"capture failed: {error}"}})
+                    stop.set()
+
+            def capture_frames(item) -> None:
                 while not stop.is_set():
                     raw, index, stamp, taken = item
                     prepared = pipeline.prepare(raw)
@@ -501,10 +519,18 @@ def run(args) -> int:
     last_card, missed = None, 0
     last_status = 0.0
     window = []
+    vision_was_on = vision_on.is_set()
+    last_processed = time.monotonic()
+    vision_errors = 0
     try:
         while not stop.is_set() and not channel.broken.is_set():
             item = frames.take(0.25)
             now = time.monotonic()
+            if vision_on.is_set() and not vision_was_on:
+                # Resuming: frames from before the pause must not count as motion or as a held pose.
+                pipeline.reset()
+                last_card, missed, last_processed = None, 0, now
+            vision_was_on = vision_on.is_set()
             if controller is not None:
                 # Motor events and timeouts every pass, not only on processed frames.
                 for event in motors.events(time.monotonic()):
@@ -520,10 +546,23 @@ def run(args) -> int:
                     # Nobody is watching the table: camera-stopped turns must not run on to their time limit.
                     controller.abort_camera_move("vision_paused", now)
                     manual.abort_all("vision_paused", now)
+                elif now - last_processed > VISION_STALL_S:
+                    # The camera or vision stalled: the turn is no longer watched either.
+                    controller.abort_camera_move("vision_stalled", now)
+                    manual.abort_all("vision_stalled", now)
                 controller.check_deadline(time.monotonic())
             if item is not None and vision_on.is_set():
                 prepared, raw_shape, index, stamp, taken = item
-                _, observation = pipeline.process(prepared, index, stamp, prepared_from=raw_shape)
+                try:
+                    _, observation = pipeline.process(prepared, index, stamp, prepared_from=raw_shape)
+                except Exception as error:  # noqa: BLE001 - one bad frame must not end the session
+                    vision_errors += 1
+                    if vision_errors in (1, 10) or vision_errors % 100 == 0:
+                        report("@S", {"vision_error": f"{type(error).__name__}: {error}", "count": vision_errors})
+                    continue
+                last_processed = time.monotonic()
+                if motors is not None:
+                    motors.watching(last_processed)
                 seq += 1
                 stats["processed"] += 1
                 stats["vision_ms"] = observation.processing_ms

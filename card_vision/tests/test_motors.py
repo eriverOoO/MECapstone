@@ -128,6 +128,39 @@ class FakeArduinoTests(unittest.TestCase):
         a.send("TURN 6 2 1 1000")
         self.assertEqual(a.poll(), ["NAK 6 TYPE"])  # the arm takes MOVE, not TURN
 
+    def test_interrupted_flip_locks_the_table_until_level(self):
+        a = self.arduino
+        a.send("MOVE 2 2 0 15")  # hold the card
+        self.clock.t += 0.7 + 180 * 0.015 + 0.5 + 0.01
+        a.poll()
+        a.send("TURN 3 1 1 500")  # a flip that ends normally keeps the plate known
+        self.clock.t += 0.35 + 0.5 + 0.6 + 0.02
+        self.assertEqual(a.poll(), ["ACK 3", "DONE 3 1 TIMEOUT 500"])
+        self.assertTrue(a.flip_level)
+        a.send("TURN 4 1 1 3000")
+        self.assertEqual(a.poll(), ["ACK 4"])
+        self.clock.t += 1.0
+        a.send("STOP 4")  # cut short: the plate may be standing
+        self.clock.t += 1.0
+        self.assertTrue(a.poll()[0].startswith("DONE 4 1 STOPPED"))
+        a.send("MOVE 5 2 180 15")
+        self.clock.t += 180 * 0.015 + 0.5 + 0.01
+        self.assertEqual(a.poll()[-1], "DONE 5 2 REACHED 3200 180")
+        a.send("TURN 6 0 1 1000")
+        self.assertEqual(a.poll(), ["NAK 6 FLIP_NOT_LEVEL"])
+        a.send("LEVEL")  # the operator looked and made it flat
+        a.send("TURN 7 0 1 1000")
+        self.assertEqual(a.poll(), ["LEVEL 1", "ACK 7"])
+
+    def test_flip_turn_time_is_capped(self):
+        a = self.arduino
+        a.send("MOVE 2 2 0 15")
+        self.clock.t += 0.7 + 180 * 0.015 + 0.5 + 0.01
+        a.poll()
+        a.send("TURN 3 1 1 20001")
+        a.send("TURN 4 1 1 20000")
+        self.assertEqual(a.poll(), ["NAK 3 ARGS", "ACK 4"])
+
     def test_arm_stop_holds_where_it_is(self):
         a = self.arduino
         a.send("MOVE 1 2 0 10")
@@ -189,6 +222,19 @@ class BusTests(unittest.TestCase):
             self.clock.t += step
             events += self.bus.poll()
         return events
+
+    def test_lost_estop_line_is_recovered_from_the_refusal(self):
+        self.bus.link.send("ESTOP")
+        self.bus.link.out.clear()  # the "ESTOP 1" line never reached the host
+        self.assertFalse(self.bus.estop)
+        self.bus.turn("table", 1, degrees=10)
+        events = self.bus.poll()
+        self.assertTrue(self.bus.estop)
+        self.assertIn({"event": "estop", "on": True}, events)
+
+    def test_flip_limit_is_checked_before_sending(self):
+        with self.assertRaises(CommandError):
+            self.bus.turn("flip", 1, ms=15000, limit_factor=1.4)
 
     def test_degrees_use_ms_per_rev(self):
         started = self.bus.turn("table", 1, degrees=90)
@@ -407,6 +453,24 @@ class ServerTests(unittest.TestCase):
         while time.monotonic() < deadline and self.server.auto:
             time.sleep(0.02)
         self.assertFalse(self.server.auto)
+
+    def test_camera_stopped_turn_stops_when_the_camera_process_goes_quiet(self):
+        from unittest.mock import patch
+        import cardvision.motors as motors_module
+        camera = MotorClient(f"127.0.0.1:{self.server.port}")
+        self.assertTrue(camera.request({"cmd": "vision", "motors": ["table"]})["ok"])
+        with patch.object(motors_module, "VISION_SILENT_S", 0.4):
+            turn = self.client.request({"cmd": "turn", "motor": "table", "deg": 90, "dir": 1,
+                                        "stop": "vision"})["turn"]
+            for _ in range(4):  # watching keeps it running
+                time.sleep(0.2)
+                camera.sock.sendall(b'{"cmd": "watching"}\n')
+            self.assertNotIn("done", [e.get("event") for e in self.client.events(0.0)
+                                      if e.get("id") == turn["id"]])
+            done = self.wait_for("done", turn["id"])  # silence: stopped by the server
+        self.assertEqual(done["outcome"], "STOPPED")
+        self.assertTrue(any(e.get("event") == "vision_stalled" for e in self.seen))
+        camera.close()
 
     def test_only_the_camera_process_sends_auto_moves(self):
         self.assertTrue(self.client.request({"cmd": "auto", "on": True})["auto"])

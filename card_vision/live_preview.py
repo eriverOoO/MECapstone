@@ -267,6 +267,7 @@ def run(args):
                 controller.observe(observation.stable_card_pose.value, observation.card_detected,
                                    observation.card_axis_angle_deg, read_time)
                 manual.observe(observation.card_detected, observation.card_axis_angle_deg, read_time)
+                motors.watching()
             read_total_ms += wait_ms
             if observation is not None:
                 vision_total_ms += observation.processing_ms

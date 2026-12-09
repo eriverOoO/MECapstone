@@ -172,6 +172,7 @@ class ServerCameraStopTests(unittest.TestCase):
             for event in camera.events(now):
                 manual.handle_event(event, now)
             manual.observe(True, (20.0 + self.arduino.angle_now(0)) % 180.0, now)  # camera view
+            camera.watching(now)  # like rig_link / live_preview after each processed frame
             self.seen.extend(self.panel.events(0))
             time.sleep(1 / 30)
         while manual.turns and time.monotonic() < deadline:  # settle, then the report
