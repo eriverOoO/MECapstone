@@ -4,16 +4,15 @@ Started over SSH by the console (or locally for a simulation). Latency first:
 - every camera frame is encoded right after capture, before vision runs, so vision never delays
   the picture; vision results travel separately as small overlay messages;
 - the encoder gets only the newest frame (late frames are dropped, never queued);
-- video goes over a direct TCP socket (TCP_NODELAY) from this Pi to the console's PC when it can
-  connect (only the SSH client's address, with a one-time token), else over SSH stdout.
+- video goes over the SSH session's stdout.
 
-Video channel (TCP socket or stdout), framed as  kind(1 byte) + length(4 bytes, big endian) + payload:
+Video channel (stdout), framed as  kind(1 byte) + length(4 bytes, big endian) + payload:
     H  header JSON {width, height, fps}       V  H.264 Annex-B bytes
     O  vision overlay JSON (one per processed frame)
 stderr: "@S {json}" status about once a second, "@M <json>" motor_server replies/events,
         "@E {json}" auto-mode events; anything else is a diagnostic line.
-stdin:  "#video stdout"  use stdout for video        "#vision on|off"
-        "#ping <t>"      answered with @S {"pong": t}  "#motors retry"
+stdin:  "#vision on|off"  "#motors retry"
+        "#ping <t>"      answered with @S {"pong": t}
                          (once pings start, CONSOLE_TIMEOUT_S without one stops every motor)
         "#vision off" also stops camera-stopped turns: nobody watches the table any more
         anything else    a motorctl.py command (text such as "turn table 90 +", or JSON)
@@ -23,7 +22,6 @@ import json
 import math
 import os
 from pathlib import Path
-import secrets
 import shutil
 import socket
 import struct
@@ -37,16 +35,14 @@ import numpy as np
 
 from cardvision.auto import AutoController, ManualVisionTurns, ServerMotors
 from cardvision.config import load_config
-from cardvision.motors import (DEFAULT_CONFIG, CommandError, connect_verified, load_motor_config,
-                               parse_text_command)
+from cardvision.motors import (DEFAULT_CONFIG, CommandError, connect_verified, listen_address,
+                               load_motor_config, parse_text_command)
 from cardvision.vision.pipeline import VisionPipeline
 from live_preview import POSE_HINTS, PreviewWriter
 
 HERE = Path(__file__).resolve().parent
 CONSOLE_TIMEOUT_S = 8.0  # no #ping for this long (console pings every 2 s): stop the motors
 CONSOLE_EXIT_S = 30.0    # still no #ping this much later: end the session and free the camera
-SEND_TIMEOUT_S = 2.0     # a direct video socket that accepts nothing for this long is dead
-VIDEO_ACK = b"K"         # sent once the direct video socket is accepted, before any frame
 VISION_STALL_S = 1.0     # no processed frame for this long: camera-stopped turns are stopped
 OUT_LOCK = threading.Lock()
 
@@ -189,57 +185,8 @@ class Channel:
             self.lock.release()
 
 
-def open_video_channel(channel: Channel, stdin_says_stdout: threading.Event, wait_seconds: float) -> None:
-    """Offer a direct TCP socket to the SSH client; fall back to stdout."""
-    client_ip = (os.environ.get("SSH_CLIENT") or "127.0.0.1").split()[0]
-    token = secrets.token_hex(16)
-    family = socket.AF_INET6 if ":" in client_ip and client_ip != "::1" else socket.AF_INET
-    try:
-        listener = socket.socket(family, socket.SOCK_STREAM)
-        local = client_ip in ("127.0.0.1", "::1")
-        listener.bind(("127.0.0.1" if local else "", 0))  # local simulation: never open a LAN port
-        listener.listen(1)
-        listener.settimeout(0.2)
-        report("@S", {"video_offer": {"port": listener.getsockname()[1], "token": token}})
-    except OSError as error:
-        report("@S", {"video_offer": None, "detail": str(error)})
-        listener = None
-    deadline = time.monotonic() + wait_seconds
-    while listener is not None and time.monotonic() < deadline and not stdin_says_stdout.is_set():
-        try:
-            connection, address = listener.accept()
-        except socket.timeout:
-            continue
-        except OSError:
-            break
-        peer = address[0].removeprefix("::ffff:")
-        if peer != client_ip.removeprefix("::ffff:") and client_ip not in ("127.0.0.1", "::1"):
-            connection.close()  # someone else on the network: do not even wait for it to talk
-            continue
-        connection.settimeout(1.0)
-        try:
-            presented = connection.recv(64).decode("ascii", "replace").strip()
-        except OSError:
-            presented = ""
-        if presented != token:
-            connection.close()  # a stale console
-            continue
-        try:
-            connection.sendall(VIDEO_ACK)  # the console switches to stdout if this never arrives
-        except OSError:
-            connection.close()
-            continue
-        # A stalled network must end in an error, not an endless sendall. A small send buffer
-        # also keeps seconds of video from piling up in the kernel when the link slows down.
-        connection.settimeout(SEND_TIMEOUT_S)
-        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 64 * 1024)
-        channel.attach(connection.sendall, "tcp")
-        listener.close()
-        report("@S", {"video": "tcp"})
-        return
-    if listener is not None:
-        listener.close()
+def open_video_channel(channel: Channel) -> None:
+    """Video goes over this SSH session's stdout: one connection, nothing else to open or secure."""
     stdout = sys.stdout.buffer
 
     def write(data: bytes) -> None:
@@ -257,7 +204,7 @@ class MotorBridge:
     def __init__(self, serial: str, fake: bool):
         self.serial, self.fake = serial, fake
         self.sock = None
-        self.address = load_motor_config()["listen"]
+        self.address = listen_address(load_motor_config(), fake)
         self.lock = threading.Lock()
 
     def start(self) -> bool:
@@ -377,7 +324,6 @@ def run(args) -> int:
         vision_on.set()
     stop = threading.Event()
     channel = Channel()
-    stdin_says_stdout = threading.Event()
     bridge = MotorBridge(args.serial, args.fake) if args.motors else None
     stats = {"captured": 0, "processed": 0, "vision_ms": 0.0, "encoded_dropped": 0}
     # Operator deadman: the console pings every 2 s. Once pings have started, silence for
@@ -389,9 +335,7 @@ def run(args) -> int:
             line = raw.strip()
             if not line:
                 continue
-            if line == "#video stdout":
-                stdin_says_stdout.set()
-            elif line.startswith("#ping"):
+            if line.startswith("#ping"):
                 console["last_ping"], console["lost"] = time.monotonic(), False
                 report("@S", {"pong": line[5:].strip()})  # right away: the console measures the round trip
             elif line in ("#vision on", "#vision off"):
@@ -443,7 +387,7 @@ def run(args) -> int:
     frames = Latest()
     encoder = writer = None
     if source is not None:
-        open_video_channel(channel, stdin_says_stdout, args.video_wait)
+        open_video_channel(channel)
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg is None:
             report("@S", {"camera": {"ok": False, "error": "FFmpeg is required on the Pi (sudo apt install ffmpeg)"}})
@@ -554,7 +498,6 @@ def run(args) -> int:
                     controller.abort_camera_move("vision_paused", now)
                     manual.abort_all("vision_paused", now)
                 elif now - last_processed > VISION_STALL_S:
-                    # The camera or vision stalled: the turn is no longer watched either.
                     controller.abort_camera_move("vision_stalled", now)
                     manual.abort_all("vision_stalled", now)
                 controller.check_deadline(time.monotonic())
@@ -637,7 +580,6 @@ def main(argv=None) -> int:
     parser.add_argument("--no-motors", dest="motors", action="store_false")
     parser.add_argument("--no-auto", dest="auto", action="store_false", help="no vision auto mode / camera stops")
     parser.add_argument("--no-vision", dest="vision", action="store_false", help="start with vision paused")
-    parser.add_argument("--video-wait", type=float, default=4.0, help="seconds to wait for the direct video socket")
     args = parser.parse_args(argv)
     os.chdir(HERE)
     try:

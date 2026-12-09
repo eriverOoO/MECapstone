@@ -17,7 +17,7 @@ import threading
 import time
 
 from cardvision.motors import (DEFAULT_CONFIG, CommandServer, FakeArduino, MotorBus, SerialLink,
-                               find_serial_port, load_motor_config, split_address)
+                               find_serial_port, listen_address, load_motor_config, split_address)
 
 
 def simulated_camera(device: FakeArduino, address: str, table: str, index: int, stop: threading.Event,
@@ -62,7 +62,7 @@ def main(argv=None) -> int:
         else:
             port = find_serial_port() if args.serial == "auto" else args.serial
             device = SerialLink(port, cfg.get("baud", 115200))
-        host, port_number = split_address(args.listen or cfg["listen"])
+        host, port_number = split_address(args.listen or listen_address(cfg, args.fake))
         log = None if args.quiet else (lambda event: print(json.dumps(event), flush=True))
         # Simulation keeps calibration in memory so the repository's motors.json is not changed.
         server = CommandServer(MotorBus(device, cfg), host, port_number, log,

@@ -92,7 +92,16 @@ def load_motor_config(path: str | Path = DEFAULT_CONFIG) -> dict:
     cfg.setdefault("min_turn_ms", 50)
     cfg.setdefault("ack_timeout_seconds", 1.0)
     cfg.setdefault("listen", "127.0.0.1:8765")
+    # Use a distinct default port for simulation; command connections still check the server type.
+    cfg.setdefault("listen_fake", "127.0.0.1:8766")
+    if cfg["listen_fake"] == cfg["listen"]:
+        raise ValueError("motors.json: listen and listen_fake must differ")
     return cfg
+
+
+def listen_address(cfg: dict, fake: bool) -> str:
+    """Where the motor server for a real (fake=False) or simulated Arduino listens."""
+    return cfg["listen_fake"] if fake else cfg["listen"]
 
 
 def split_address(address: str) -> tuple[str, int]:

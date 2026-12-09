@@ -25,13 +25,13 @@ import threading
 import time
 
 from cardvision.motors import (DEFAULT_CONFIG, CommandError, MotorClient, check_server_kind,  # noqa: F401
-                               connect_verified, load_motor_config, parse_text_command)
+                               connect_verified, listen_address, load_motor_config, parse_text_command)
 
 HERE = Path(__file__).resolve().parent
 
 
 def server_address(args) -> str:
-    return args.server or load_motor_config(args.config)["listen"]
+    return args.server or listen_address(load_motor_config(args.config), args.fake)
 
 
 def ensure_server(args, address: str) -> None:
@@ -51,7 +51,8 @@ def ensure_server(args, address: str) -> None:
             client.close()
         check_server_kind(str(status.get("link", "")), fake, address)
         return
-    log_path = Path(tempfile.gettempdir()) / "mecapstone-motor-server.log"
+    log_name = "mecapstone-motor-simulation.log" if fake else "mecapstone-motor-server.log"
+    log_path = Path(tempfile.gettempdir()) / log_name
     command = [sys.executable, str(HERE / "motor_server.py"), "--config", str(args.config), "--listen", address]
     command += ["--fake"] if args.fake else ["--serial", args.serial]
     options = {"start_new_session": True} if os.name == "posix" else {

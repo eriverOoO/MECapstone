@@ -1,6 +1,7 @@
 {
   "_note": "motor_server.py settings for arduino/CardMotors v8 (pins: table 8, flip 6, align arm 7; kill switch 2). index = motor number in the sketch. continuous: ms_per_rev = measured time for one 360 deg turn per direction (forward = dir 1); starting values come from the old TimedCardServo timings (table 90 deg = 6 s, flip 180 deg = 3.4 s forward / 5.2 s back) -- calibrate them. positional: positions in degrees, step_ms per 1-degree step.",
   "listen": "127.0.0.1:8765",
+  "listen_fake": "127.0.0.1:8766",
   "baud": 115200,
   "max_turn_ms": 60000,
   "min_turn_ms": 50,

@@ -1,8 +1,6 @@
 """Fixes from the code review: simulation/real server mix-up and the rig_link video channel."""
 import argparse
 import io
-import os
-import socket
 import struct
 import sys
 import threading
@@ -15,11 +13,21 @@ import motorctl
 import rig_link
 from cardvision.auto import ServerMotors
 from cardvision.config import load_config
-from cardvision.motors import CommandServer, FakeArduino, MotorBus, MotorClient, connect_verified, load_motor_config
+from cardvision.motors import (CommandServer, FakeArduino, MotorBus, MotorClient, connect_verified,
+                               listen_address, load_motor_config)
 from cardvision.vision.pipeline import POSE_CHANGED_REASONS
 from rig_link import Channel
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pi_connect"))
+
+
+class PortTests(unittest.TestCase):
+    def test_simulation_and_real_servers_never_share_a_port(self):
+        cfg = load_motor_config()
+        self.assertNotEqual(listen_address(cfg, True), listen_address(cfg, False))
+        for fake in (True, False):
+            args = argparse.Namespace(config=motorctl.DEFAULT_CONFIG, fake=fake, server=None)
+            self.assertEqual(motorctl.server_address(args), listen_address(cfg, fake))
 
 
 class ServerKindTests(unittest.TestCase):
@@ -129,7 +137,7 @@ class ChannelTests(unittest.TestCase):
             written.append(data[:1])
 
         channel = Channel()
-        channel.attach(slow_out, "tcp")
+        channel.attach(slow_out, "ssh")
         video = threading.Thread(target=channel.send, args=(b"V", b"x" * 10))
         video.start()
         while not channel.lock.locked():
@@ -145,50 +153,9 @@ class ChannelTests(unittest.TestCase):
             raise TimeoutError("timed out")
 
         channel = Channel()
-        channel.attach(dead, "tcp")
+        channel.attach(dead, "ssh")
         self.assertFalse(channel.send(b"V", b"x"))
         self.assertTrue(channel.broken.is_set())
-
-
-class VideoHandshakeTests(unittest.TestCase):
-    def test_accepted_socket_gets_an_ack_before_any_frame(self):
-        offers = []
-
-        def capture(prefix, message):
-            if isinstance(message, dict) and message.get("video_offer"):
-                offers.append(message["video_offer"])
-
-        channel, says_stdout = Channel(), threading.Event()
-        with patch.object(rig_link, "report", capture), patch.dict(os.environ, {"SSH_CLIENT": ""}):
-            thread = threading.Thread(target=rig_link.open_video_channel, args=(channel, says_stdout, 5.0))
-            thread.start()
-            while not offers:
-                pass
-            sock = socket.create_connection(("127.0.0.1", offers[0]["port"]), timeout=2)
-            sock.sendall(offers[0]["token"].encode() + b"\n")
-            self.assertEqual(sock.recv(1), rig_link.VIDEO_ACK)
-            thread.join(2)
-        self.assertEqual(channel.mode, "tcp")
-        channel.send(b"O", b"{}")
-        self.assertEqual(sock.recv(5), b"O" + struct.pack(">I", 2))
-        sock.close()
-
-    def test_wrong_token_gets_no_ack(self):
-        offers = []
-        channel, says_stdout = Channel(), threading.Event()
-        with patch.object(rig_link, "report",
-                          lambda prefix, m: offers.append(m["video_offer"]) if isinstance(m, dict) and
-                          m.get("video_offer") else None), patch.dict(os.environ, {"SSH_CLIENT": ""}):
-            thread = threading.Thread(target=rig_link.open_video_channel, args=(channel, says_stdout, 5.0))
-            thread.start()
-            while not offers:
-                pass
-            sock = socket.create_connection(("127.0.0.1", offers[0]["port"]), timeout=2)
-            sock.sendall(b"nope\n")
-            self.assertEqual(sock.recv(1), b"")  # closed without the ack: the console falls back
-            sock.close()
-            says_stdout.set()
-            thread.join(2)
 
 
 class ConsoleParserTests(unittest.TestCase):

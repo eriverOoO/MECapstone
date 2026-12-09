@@ -15,7 +15,6 @@ from pathlib import Path
 import queue
 import shlex
 import shutil
-import socket
 import struct
 import subprocess
 import sys
@@ -31,7 +30,6 @@ from motor_panel import (ACCENT, BACKGROUND, ERROR, INK, MUTED, NEW_CONSOLE, NO_
 ROOT = Path(__file__).resolve().parents[1]
 CARD_VISION = ROOT / "card_vision"
 VIEW_W, VIEW_H = 854, 480  # fits a 1080p screen with the motor panel below
-VIDEO_ACK = b"K"            # rig_link.py accepted the direct video socket
 MAX_MESSAGE = 8 * 1024 * 1024  # a bigger length field means the stream is corrupt
 FROZEN_S = 2.0              # no new frame this long: tell the operator the picture is old
 OK, WARN, BAD, OFF = "#1a8f4c", "#c98a00", ERROR, "#8a9aa5"
@@ -84,9 +82,8 @@ def decoder_command(width: int, height: int) -> list[str]:
 class Session:
     """Runs rig_link.py (over SSH or locally) and splits what it sends into video, overlays and lines."""
 
-    def __init__(self, command: list[str], *, env=None, creationflags=0, video_host: str, events: queue.Queue):
+    def __init__(self, command: list[str], *, env=None, creationflags=0, events: queue.Queue):
         self.events = events
-        self.video_host = video_host
         self.lock = threading.Lock()
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, env=env, creationflags=creationflags, bufsize=0)
@@ -99,8 +96,9 @@ class Session:
         self.ping_sent: dict[str, float] = {}
         self.rtt_ms = None
         self.closed = False
-        self.video_sock = None
         threading.Thread(target=self._read_lines, daemon=True).start()
+        # video arrives framed on the session's stdout (rig_link.py)
+        threading.Thread(target=self._read_video, args=(self.process.stdout,), daemon=True).start()
 
     # lines on stderr: @S status, @M motor server, @E auto events, anything else diagnostics
     def _read_lines(self) -> None:
@@ -122,38 +120,11 @@ class Session:
                     if sent is not None:  # measured here, not in the 50 ms UI pump
                         self.rtt_ms = (time.monotonic() - sent) * 1000
                     continue
-                if "video_offer" in message:
-                    threading.Thread(target=self._open_video, args=(message["video_offer"],), daemon=True).start()
                 self.events.put(("status", message))
             elif line.strip():
                 self.events.put(("log", line))
         self.process.wait()
         self.events.put(("ended", self))
-
-    def _open_video(self, offer) -> None:
-        stream = None
-        if offer:
-            try:
-                sock = socket.create_connection((self.video_host, offer["port"]), timeout=3)
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
-                sock.sendall(offer["token"].encode("ascii") + b"\n")
-                # The Pi acknowledges an accepted socket; a rejected one (wrong address seen by the
-                # Pi, proxy in between) is closed without it, and the video must go over SSH instead.
-                if sock.recv(1) != VIDEO_ACK:
-                    sock.close()
-                    raise OSError("the Pi did not accept the direct connection")
-                sock.settimeout(None)
-                self.video_sock = sock
-                stream = sock.makefile("rb", buffering=0)
-                self.events.put(("status", {"video_path": "직접 연결 (TCP)"}))
-            except OSError as error:
-                self.events.put(("log", f"직접 영상 연결 실패 ({error}) · SSH로 받습니다"))
-        if stream is None:
-            self.send("#video stdout")
-            stream = self.process.stdout
-            self.events.put(("status", {"video_path": "SSH 경유 (직접 연결 불가)"}))
-        self._read_video(stream)
 
     def _read_exact(self, stream, size: int) -> bytes | None:
         data = bytearray()
@@ -249,12 +220,6 @@ class Session:
             self.process.terminate()
         if self.decoder is not None and self.decoder.poll() is None:
             self.decoder.kill()
-        if self.video_sock is not None:
-            try:
-                self.video_sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            self.video_sock.close()
 
 
 class MotorPort:
@@ -469,8 +434,7 @@ class Console:
             if simulated:
                 python, env = project_python()
                 command = [python, "-u", str(CARD_VISION / "rig_link.py"), "--camera", "demo", "--fake", "--no-auto"]
-                session = Session(command, env=env, creationflags=NO_WINDOW, video_host="127.0.0.1",
-                                  events=self.events)
+                session = Session(command, env=env, creationflags=NO_WINDOW, events=self.events)
             else:
                 target = Target.from_fields(self.fields())
                 self.save_settings()
@@ -482,11 +446,12 @@ class Console:
                 command = [*target.ssh_args(), *options, "-T", target.host, remote]
                 self.retry_console = key_login  # if the key is refused, ask for the password once
                 session = Session(command, creationflags=NO_WINDOW if key_login else NEW_CONSOLE,
-                                  video_host=target.host, events=self.events)
+                                  events=self.events)
         except (OSError, ValueError) as error:
             self.status.set(f"연결 실패: {error}")
             return
         self.session = session
+        self.video_path = "로컬" if simulated else "SSH"
         self.session_started = time.monotonic()
         self.panel.process = MotorPort(session)
         self.connect_button.configure(text="끊기")
