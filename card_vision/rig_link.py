@@ -549,8 +549,12 @@ def run(args) -> int:
                 stats["vision_ms"] = observation.processing_ms
                 if controller is not None:
                     controller.observe(observation.stable_card_pose.value, observation.card_detected,
-                                       observation.card_axis_angle_deg, taken)
-                    manual.observe(observation.card_detected, observation.card_axis_angle_deg, taken)
+                                       observation.card_axis_angle_deg, taken,
+                                       frame_pose=observation.card_pose.value if observation.card_pose else None,
+                                       card_quad=observation.card_quad)
+                    pipeline.card_hint = controller.card_hint
+                    manual.observe(observation.card_detected, observation.card_axis_angle_deg, taken,
+                                   observation.card_pose.value if observation.card_pose else None)
                     seen = (observation.stable_card_pose.value, observation.card_detected,
                             None if observation.card_axis_angle_deg is None else round(observation.card_axis_angle_deg / 5) * 5,
                             controller.status_text)

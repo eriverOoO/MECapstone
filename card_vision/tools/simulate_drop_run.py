@@ -163,7 +163,7 @@ def run(args) -> list[dict]:
             if world.on_stage and world.angles()[2] < 30:
                 world.press(dt, not args.no_guide)
             obs = world.observe()
-            ctrl.observe(world.stabilize(obs[0]), obs[1], obs[2], clock.t)
+            ctrl.observe(world.stabilize(obs[0]), obs[1], obs[2], clock.t, frame_pose=obs[0])
             if phase == "on" and (ctrl.state in ("ALIGNED", "ERROR") or clock.t - landed_t > CARD_TIMEOUT_S):
                 record = measure(n, front_up, chip_dir, world, ctrl, clock.t - landed_t)
                 results.append(record)

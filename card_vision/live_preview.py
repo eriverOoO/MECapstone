@@ -265,8 +265,12 @@ def run(args):
                         controller.handle_event(event, monotonic())
                         manual.handle_event(event, monotonic())
                 controller.observe(observation.stable_card_pose.value, observation.card_detected,
-                                   observation.card_axis_angle_deg, read_time)
-                manual.observe(observation.card_detected, observation.card_axis_angle_deg, read_time)
+                                   observation.card_axis_angle_deg, read_time,
+                                   frame_pose=observation.card_pose.value if observation.card_pose else None,
+                                   card_quad=observation.card_quad)
+                pipeline.card_hint = controller.card_hint
+                manual.observe(observation.card_detected, observation.card_axis_angle_deg, read_time,
+                               observation.card_pose.value if observation.card_pose else None)
                 motors.watching()
             read_total_ms += wait_ms
             if observation is not None:

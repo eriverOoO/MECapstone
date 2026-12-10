@@ -39,21 +39,25 @@ class Harness:
     def reset(self):
         self.resets += 1
 
-    def frame(self, pose="UNKNOWN", angle=0.0, card=True, dt=0.1):
+    def frame(self, pose="UNKNOWN", angle=0.0, card=True, dt=0.1, quad=None):
         self.t += dt
-        self.c.observe(pose, card, angle if card else None, self.t)
+        self.c.observe(pose, card, angle if card else None, self.t, frame_pose=pose, card_quad=quad)
 
     def finish(self, outcome=None):
         """DONE for the current move and any chained ones (hold -> flip), then let it settle.
         Default outcome as the firmware reports it: REACHED for arm moves and flips (end switch),
         TIMEOUT for table turns."""
         while self.c.state == "MOVING":
-            move_id = self.c.move["id"]
-            done = outcome or ("REACHED" if self.c.move["kind"] in ("position", "switch") else "TIMEOUT")
-            self.c.handle_event({"event": "ack", "id": move_id}, self.t)
-            self.c.handle_event({"event": "done", "id": move_id, "outcome": done, "run_ms": 1}, self.t)
+            self.finish_one(outcome)
             self.frame(dt=1.0)  # past settle_seconds -> next chained step or WAIT_POSE
         self.assertState("WAIT_POSE")
+
+    def finish_one(self, outcome=None):
+        """DONE for the current move only; the controller is then settling."""
+        move_id = self.c.move["id"]
+        done = outcome or ("REACHED" if self.c.move["kind"] in ("position", "switch") else "TIMEOUT")
+        self.c.handle_event({"event": "ack", "id": move_id}, self.t)
+        self.c.handle_event({"event": "done", "id": move_id, "outcome": done, "run_ms": 1}, self.t)
 
     def assertState(self, state):
         assert self.c.state == state, (self.c.state, self.c.reason)
@@ -160,16 +164,14 @@ class FlowTests(unittest.TestCase):
         h.frame("FRONT_RIGHT")
         self.assertEqual(h.motors.turns, [])
 
-    def test_front_target_is_aligned_without_moves(self):
+    def test_front_at_the_exit_is_held_released_and_done(self):
         h = Harness()
-        h.frame("FRONT_LEFT")
+        h.frame("FRONT_LEFT", 2.0)
+        self.assertEqual(h.motors.turns, [("align", "pos", "hold")])
+        h.finish()  # hold, then the chained release
+        self.assertEqual(h.motors.turns, [("align", "pos", "hold"), ("align", "pos", "home")])
+        h.frame("UNKNOWN", 2.0)  # whatever it shows now: done
         h.assertState("ALIGNED")
-        self.assertEqual(h.motors.turns, [])
-
-    def test_vertical_pose_on_a_horizontal_card_is_an_error(self):
-        h = Harness()
-        h.frame("FRONT_UP", 3)
-        self.assertEqual((h.c.state, h.c.reason), ("ERROR", "card_horizontal_but_pose_front_up"))
 
     def axis_turn_until(self, h, angles, pose="UNKNOWN"):
         """ACK the current table turn, feed angles until a STOP goes out; returns the angle it stopped at."""
@@ -181,55 +183,124 @@ class FlowTests(unittest.TestCase):
                 return angle
         return None
 
-    def test_table_turns_the_short_way_until_the_axis_is_near_zero(self):
-        for start, direction in ((35, 1), (85, 1), (95, -1), (150, -1)):
+    def test_front_turns_until_the_chip_points_to_the_exit(self):
+        # shown angle grows clockwise: 35 -> turn counter-clockwise (dir -cw_dir) the short way
+        for start, direction in ((35, -1), (85, -1), (95, 1), (150, 1)):
             with self.subTest(start=start):
                 h = Harness()
-                h.frame("FRONT_LEFT", start)
-                self.assertEqual(h.motors.turns, [("table", direction, 360.0)])
+                h.frame("FRONT_UP", start)
+                self.assertEqual(h.motors.turns, [("table", direction, 3600.0)])  # no lap limit
                 self.assertEqual(h.c.move["kind"], "axis")
-        h = Harness()
-        h.frame("FRONT_LEFT", 4.0)  # within +-5: no turn
-        h.assertState("ALIGNED")
-        h = Harness()
-        h.frame("FRONT_LEFT", 176.0)
-        h.assertState("ALIGNED")
-
-    def test_axis_turn_stops_inside_the_stop_window_then_verifies(self):
         h = Harness()
         h.frame("FRONT_UP", 60)
         self.assertEqual(self.axis_turn_until(h, (55, 40, 25, 12, 9, 7.5, 5.5)), 5.5)  # stop_window_deg 6
         h.finish("STOPPED")
-        h.frame("FRONT_LEFT", 2.0)  # coasted a little further: within tolerance
-        h.assertState("ALIGNED")
+        h.frame("FRONT_LEFT", 2.0)
+        self.assertEqual(h.motors.turns[-1], ("align", "pos", "hold"))
 
-    def test_axis_overshoot_beyond_tolerance_turns_back(self):
+    def test_chip_on_the_wrong_side_is_passed_until_it_comes_round(self):
         h = Harness()
-        h.frame("FRONT_LEFT", 30)
-        self.axis_turn_until(h, (20, 6))
-        h.finish("STOPPED")
-        h.frame("FRONT_LEFT", 170.0)  # overshot to -10 deg
-        self.assertEqual(h.motors.turns[-1], ("table", -1, 360.0))  # back the other (short) way
+        h.frame("FRONT_UP", 60)
+        move_id = h.c.move["id"]
+        h.c.handle_event({"event": "ack", "id": move_id}, h.t)
+        h.frame("FRONT_RIGHT", 4)  # horizontal, but the chip points away from the exit: go on
+        h.frame("FRONT_RIGHT", 178)
+        self.assertEqual(h.motors.stops, [])
+        for angle in (150, 120, 90, 60, 30):
+            h.frame("UNKNOWN", angle)
+        self.assertEqual(h.motors.stops, [])
+        h.frame("FRONT_LEFT", 5)
+        self.assertEqual(h.motors.stops, [move_id])
+
+    def test_horizontal_front_card_with_chip_on_the_wrong_side_turns_half_round(self):
+        h = Harness()
+        h.frame("FRONT_RIGHT", 2)
+        self.assertEqual(h.motors.turns, [("table", -1, 3600.0)])
+        self.assertIsNone(self.axis_turn_until(h, (1, 178, 120, 60)))
+        self.assertEqual(self.axis_turn_until(h, (10, 5), pose="FRONT_LEFT"), 5)
 
     def test_cw_dir_sets_which_motor_direction_is_clockwise(self):
         h = Harness(table_align={"cw_dir": -1})
-        h.frame("FRONT_LEFT", 35)
-        self.assertEqual(h.motors.turns, [("table", -1, 360.0)])
+        h.frame("FRONT_UP", 35)
+        self.assertEqual(h.motors.turns, [("table", 1, 3600.0)])
         self.assertIn("to 0 deg", h.c.status_text)
 
-    def test_chip_on_the_wrong_side_gets_a_half_turn(self):
-        h = Harness()
-        h.frame("FRONT_RIGHT", 2)
-        self.assertEqual(h.motors.turns, [("table", 1, 360.0)])
-        # still near 0 at first: must not stop until the card has turned away and come back round
-        self.assertEqual(self.axis_turn_until(h, (2, 1, 178, 160, 120, 90, 60, 30, 10, 5)), 5)
+    def test_tilted_card_without_a_pose_is_turned_horizontal_first(self):
+        h = Harness(card_present_frames=3)
+        for _ in range(3):
+            h.frame("UNKNOWN", 40.0)
+        self.assertEqual(h.motors.turns, [("table", -1, 3600.0)])
+        self.axis_turn_until(h, (30, 20, 10, 5.5))
         h.finish("STOPPED")
-        h.frame("FRONT_LEFT", 1)
+        h.frame("BACK_HORIZONTAL", 1.0)
+        self.assertEqual(h.motors.turns[-1], ("align", "pos", "hold"))  # now a back card: hold to flip
+
+    def test_back_card_flips_remembers_the_chip_and_turns_it_to_the_exit(self):
+        h = Harness()
+        h.frame("BACK_VERTICAL", 80)
+        self.assertEqual(h.motors.turns, [("table", -1, 3600.0)])  # only horizontal, the short way (80 -> 0)
+        self.axis_turn_until(h, (60, 30, 10, 4), pose="BACK_HORIZONTAL")
+        h.finish("STOPPED")
+        h.frame("BACK_HORIZONTAL", 2, quad="before hold")
+        self.assertIsNone(h.c.card_hint)  # not flipped yet
+        h.frame("BACK_HORIZONTAL", 2, quad="moving")  # the arm is moving onto the card
+        h.finish_one()  # the hold is done
+        h.frame("BACK_HORIZONTAL", 2, quad="held")  # settling after the hold
+        h.frame("BACK_HORIZONTAL", 2, dt=1.0)  # settled: the flip out starts
+        h.finish()
+        self.assertEqual(h.motors.turns[-2:], [("align", "pos", "hold"), ("flip", 1, 180.0)])
+        self.assertEqual(h.c.card_hint, "held")  # where the card was once held, for the flipped vision
+        h.frame("FRONT_RIGHT", 2, quad="flipped")  # flipped: chip seen on the right in some frames (through the plate)
+        self.assertEqual(h.c.card_hint, "held")  # flipped frames do not move it
+        h.frame("BACK_HORIZONTAL", 2)
+        h.frame(card=False)
+        self.assertIsNone(h.c.remembered)
+        h.frame("FRONT_RIGHT", 2)
+        h.frame("FRONT_LEFT", 2)
+        h.frame("FRONT_RIGHT", 2)
+        self.assertIsNone(h.c.remembered)  # 3 to 1: one side must lead by 3
+        h.frame("FRONT_RIGHT", 2)
+        self.assertEqual(h.c.remembered, "FRONT_RIGHT")  # up_down mirror keeps left/right
+        self.assertIsNone(h.c.card_hint)  # flipping back
+        h.finish()  # flip back, then release
+        self.assertEqual(h.motors.turns[-2:], [("flip", -1, 180.0), ("align", "pos", "home")])
+        h.frame("BACK_HORIZONTAL", 2)
+        self.assertEqual(h.motors.turns[-1], ("table", 1, 3600.0))  # half turn: chip from right to the exit
+        self.assertIsNone(self.axis_turn_until(h, (2, 1, 178), pose="BACK_HORIZONTAL"))
+        self.assertEqual(self.axis_turn_until(h, (120, 60, 20, 5), pose="BACK_HORIZONTAL"), 5)
+        h.finish("STOPPED")
+        h.frame("BACK_HORIZONTAL", 1)
         h.assertState("ALIGNED")
+        self.assertEqual(len(h.motors.turns), 6)  # turn, hold, flip, flip back, release, half turn
+
+    def test_back_card_with_chip_already_at_the_exit_needs_no_turn(self):
+        for mirror, seen in (("up_down", "FRONT_LEFT"), ("left_right", "FRONT_RIGHT")):
+            with self.subTest(mirror=mirror):
+                h = Harness(flip_mirror=mirror)
+                h.frame("BACK_HORIZONTAL", 0)
+                h.finish()
+                for _ in range(3):
+                    h.frame(seen, 0)
+                self.assertEqual(h.c.remembered, "FRONT_LEFT")
+                h.finish()
+                h.frame("BACK_HORIZONTAL", 0)
+                h.assertState("ALIGNED")
+                self.assertEqual(h.motors.turns, [("align", "pos", "hold"), ("flip", 1, 180.0),
+                                                  ("flip", -1, 180.0), ("align", "pos", "home")])
+
+    def test_flip_that_shows_no_chip_is_an_error(self):
+        h = Harness()
+        h.frame("BACK_HORIZONTAL", 0)
+        h.finish()
+        for _ in range(5):
+            h.frame("BACK_HORIZONTAL", 0)
+        h.assertState("WAIT_POSE")  # keeps looking for the chip until the pose timeout
+        h.frame("BACK_HORIZONTAL", 0, dt=60)
+        self.assertEqual((h.c.state, h.c.reason), ("ERROR", "flip_showed_no_chip_side"))
 
     def test_small_correction_does_not_stop_at_once(self):
         h = Harness()
-        h.frame("FRONT_LEFT", 7.0)  # outside tolerance 5 but already inside stop_window 6+
+        h.frame("FRONT_LEFT", 7.0)  # chip at the exit, outside tolerance 5 but inside stop_window 6
         self.assertEqual(self.axis_turn_until(h, (7.0, 6.9, 5.0, 3.4)), 3.4)  # stops half way (3.5)
 
     def test_lost_card_stops_the_axis_turn(self):
@@ -239,47 +310,6 @@ class FlowTests(unittest.TestCase):
         for _ in range(9):  # card_hold_frames 8
             h.frame(card=False)
         self.assertEqual(h.motors.stops, [1])
-
-    def test_horizontal_back_card_turns_vertical_then_flips_and_turns_chip_to_exit(self):
-        h = Harness()
-        h.frame("BACK_HORIZONTAL", 0)
-        self.assertEqual(h.motors.turns, [("table", -1, 360.0)])  # 0 deg is -90 from vertical
-        self.assertEqual(h.c.phase, "back_turn")
-        self.axis_turn_until(h, (20, 50, 80, 85), pose="BACK_HORIZONTAL")
-        h.finish("STOPPED")
-        h.frame("BACK_VERTICAL", 88)
-        self.assertEqual(h.motors.turns[-1], ("align", "pos", "hold"))  # hold again before the flip
-        h.finish()  # hold, then the chained flip and the plate coming back
-        self.assertEqual(h.motors.turns[-2:], [("flip", 1, 180.0), ("flip", -1, 180.0)])
-        h.frame("FRONT_UP", 88)  # flipped: chip visible
-        self.assertEqual(h.motors.turns[-1], ("align", "pos", "home"))  # release before the table turns
-        h.finish()
-        h.frame("FRONT_UP", 88)
-        self.assertEqual(h.motors.turns[-1], ("table", 1, 360.0))
-        self.axis_turn_until(h, (60, 30, 5))
-        h.finish("STOPPED")
-        h.frame("FRONT_LEFT", 2)
-        h.assertState("ALIGNED")
-        self.assertEqual(len(h.motors.turns), 6)  # turn, hold, flip, plate back, release, turn
-
-    def test_vertical_back_card_flips_without_a_table_turn(self):
-        h = Harness()
-        h.frame("BACK_VERTICAL", 92)
-        self.assertEqual(h.motors.turns, [("align", "pos", "hold")])
-        h.finish()
-        h.frame("FRONT_LEFT", 0)
-        h.finish()
-        h.frame("FRONT_LEFT", 0)
-        h.assertState("ALIGNED")
-        self.assertEqual(h.motors.turns, [("align", "pos", "hold"), ("flip", 1, 180.0), ("flip", -1, 180.0),
-                                          ("align", "pos", "home")])
-
-    def test_flip_that_shows_no_chip_is_an_error(self):
-        h = Harness()
-        h.frame("BACK_VERTICAL", 90)
-        h.finish()
-        h.frame("BACK_VERTICAL", 90)
-        self.assertEqual((h.c.state, h.c.reason), ("ERROR", "flip_showed_no_chip"))
 
     def test_interrupted_move_stops_the_sequence(self):
         # A flip cut short (host lost, kill switch, someone's STOP) leaves the plate half way:
@@ -307,6 +337,8 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(h.motors.turns, [("align", "pos", "hold")])
         h.finish()
         self.assertEqual(h.motors.turns, [("align", "pos", "hold"), ("align", "pos", "home"), ("table", 1, 360.0)])
+        h.frame("FRONT_LEFT")
+        h.finish()  # hold and release at the exit
         h.frame("FRONT_LEFT")
         h.assertState("ALIGNED")
 

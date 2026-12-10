@@ -2,7 +2,7 @@ import time
 import cv2
 import numpy as np
 from ..models import CardPose, Observation, Status
-from .card_detector import CardDetector
+from .card_detector import CardDetector, CardResult
 from .chip_detector import ChipDetector
 from .geometry import classify, classify_pose, project
 from .temporal import Stabilizer
@@ -20,6 +20,11 @@ class VisionPipeline:
         self.card = CardDetector(cfg["card"])
         self.chip = ChipDetector(cfg["chip"])
         self.previous = None
+        # Auto mode while the card is flipped: the card quad from before the flip. The card is
+        # then searched with that size and angle when its own outline cannot be found.
+        self.card_hint = None
+        self.card_size = None  # the last card measured from its whole outline (its size is reused)
+        self.frames_since_card = 10 ** 9  # processed frames since a card was last found
         self.recognizer = None
         recognition=cfg.get("recognition",{})
         if recognition.get("enabled",False):
@@ -86,7 +91,29 @@ class VisionPipeline:
         if self.recognizer is not None:
             self.recognizer.process(frame,obs)
             return self._finish(source_shape,frame,obs,started,still_image)
-        result = self.card.detect(frame)
+        # A card whose end went under the ring is looked for by its size, but only shortly after a
+        # card was seen: a card cannot vanish between frames, and an empty stage stays fast.
+        recent = still_image or self.frames_since_card <= self.cfg["card"].get("known_size_frames", 30)
+        result = self.card.detect(frame, hint=self.card_hint,
+                                  size_hint=self.card_size if self.card_hint is None and recent else None)
+        method = result.debug.get("card_method")
+        if method == "known_size_card":
+            # Accept the first place where a contact confirms it is a card: a card-sized rectangle
+            # of ring and plate edges has none, and along a card with a hidden end several places fit.
+            confirmed = None
+            for quad in result.debug.get("known_size_quads", [result.quad]):
+                placed = self.card.result_for(frame, quad, result.score, result.debug)
+                if self._chip_confirms(placed.normalized):
+                    confirmed = placed
+                    break
+            if confirmed is None:
+                result.debug["card_method"] = "none"
+                result = CardResult(None, 0.0, None, None, result.debug)
+            else:
+                result = confirmed
+        elif result.quad is not None and method not in ("remembered_card", "known_size_card"):
+            self.card_size = result.quad  # the camera is fixed: every card has this size
+        self.frames_since_card = 0 if result.quad is not None else self.frames_since_card + 1
         obs.debug = result.debug
         obs.card_method=result.debug.get("card_method","none") if result.quad is not None else "none"
         obs.inspection_roi = result.debug.get("inspection_roi")
@@ -192,6 +219,16 @@ class VisionPipeline:
                                             contact_clipped_fraction=contact_clipped)
             if pose_quality_ok:
                 obs.chip_presence="PRESENT" if obs.chip_detected else "UNCERTAIN" if candidates else "NOT_DETECTED"
+            if self.card_hint is not None and pose_quality_ok and not obs.chip_detected:
+                box = self._flipped_chip_end(result.normalized)
+                if box is not None:
+                    x, y, w, h = box
+                    corners = np.array([[x, y], [x+w, y], [x+w, y+h], [x, y+h]], np.float32)
+                    obs.chip_polygon = project(corners, result.inverse)
+                    obs.chip_center = tuple(float(v) for v in project(np.array([[x+w/2, y+h/2]]), result.inverse)[0])
+                    obs.chip_box, obs.chip_detected, obs.chip_presence = box, True, "PRESENT"
+                    position_unconfirmed = False
+                    obs.debug["chip_method"] = "flipped_end"
             axis=(result.quad[1]-result.quad[0]+result.quad[2]-result.quad[3])/2
             obs.card_axis_angle_deg=float(np.degrees(np.arctan2(axis[1],axis[0]))%180)
             if obs.chip_detected:
@@ -227,6 +264,30 @@ class VisionPipeline:
                     obs.pose_reason = ("weak_chip_candidate" if candidates[0].score < self.cfg["chip"]["min_score"]
                                        else "ambiguous_chip_candidates")
         return self._finish(source_shape,frame,obs,started,still_image)
+
+    def _chip_confirms(self, card: np.ndarray) -> bool:
+        """A clear contact where contacts are: the card found by its size alone is a card."""
+        chip = self.cfg["chip"]
+        candidates, _ = self.chip.detect(card)
+        return bool(candidates) and candidates[0].score >= chip["min_score"] and (
+            len(candidates) == 1 or candidates[0].score - candidates[1].score >= chip["ambiguity_margin"]) and \
+            position_confirmed(candidates[0].box, card.shape, chip)
+
+    def _flipped_chip_end(self, card: np.ndarray):
+        """Flipped (auto mode): the card is flipped only when its chip faces down, so the chip is
+        there, seen blurred through the plate. Which end of the card holds it is enough: the end
+        that looks more like a contact than the other, by a clear margin. None = no clear answer."""
+        if self.chip.learned is None:
+            return None
+        gray = cv2.cvtColor(card, cv2.COLOR_BGR2GRAY)
+        ends = []
+        for region in ([.03, .15, .42, .85], [.58, .15, .97, .85]):
+            found = self.chip.learned.detect(gray, minimum=-5., search_regions=[region])
+            ends.append(max(found, key=lambda item: item[1], default=(None, -np.inf)))
+        (first, first_score), (second, second_score) = ends
+        if abs(first_score - second_score) < self.cfg["chip"].get("flipped_end_margin", .2):
+            return None
+        return first if first_score > second_score else second
 
     def _finish(self,source_shape,frame,obs,started,still_image=False):
         sh,sw=source_shape

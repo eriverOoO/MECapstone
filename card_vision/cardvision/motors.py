@@ -40,6 +40,7 @@ ARM_MS, RAMP_MS, SETTLE_MS = 350, 250, 350
 ARM_HOME_MS, ARM_SETTLE_MS = 700, 500
 # Firmware roles by motor index (CardMotors.ino TABLE, FLIP, ARM).
 TABLE_INDEX, FLIP_INDEX, ARM_INDEX = 0, 1, 2
+FLIP_SWITCH_HEADROOM = 1.5  # flip by degrees: time cap = calibrated time x this (the end switch ends it)
 NAK_TEXT = {
     "estop": "kill switch / ESTOP is active",
     "not_held": "the align arm must hold the card (move it to hold) before flipping",
@@ -270,8 +271,6 @@ class FakeArduino:
                 return self._nak(turn_id, "NOT_HELD")
             if motor == TABLE_INDEX and not self._arm_up():
                 return self._nak(turn_id, "NOT_RELEASED")
-            if motor == TABLE_INDEX and not self.flip_level:
-                return self._nak(turn_id, "FLIP_NOT_LEVEL")
             if motor == FLIP_INDEX and b > FLIP_MAX_MS:
                 return self._nak(turn_id, "ARGS")
             if motor == FLIP_INDEX and self._flip_switch(a):
@@ -650,7 +649,13 @@ class MotorBus:
                 raise CommandError("ms must be a finite number")
         if not limit_factor >= 1.0 or not math.isfinite(limit_factor):
             raise CommandError("limit_factor must be >= 1")
+        if spec["index"] == FLIP_INDEX and degrees is not None:
+            # the end switch stops a flip; the calibrated time is only its cap, so leave headroom
+            limit_factor = max(limit_factor, FLIP_SWITCH_HEADROOM)
         limit = int(round(nominal * limit_factor))
+        if stop == "vision" and degrees is not None:
+            # the camera stops it ("turn until the target"); the time cap is only the safety
+            limit = min(limit, self.cfg["max_turn_ms"])
         if not self.cfg["min_turn_ms"] <= limit <= self.cfg["max_turn_ms"]:
             raise CommandError(f"turn time {limit} ms is outside "
                                f"{self.cfg['min_turn_ms']}..{self.cfg['max_turn_ms']} ms")

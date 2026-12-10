@@ -166,14 +166,14 @@ class FakeArduinoTests(unittest.TestCase):
         self.assertEqual(a.poll(), ["SW 0 1"])
         self.assertEqual(parse_text_command("sw"), {"cmd": "switches"})
 
-    def test_table_refuses_while_the_flip_plate_is_off_its_flat_switch(self):
+    def test_table_ignores_the_flip_end_switches(self):
         a = self.arduino
-        a.angles[1] = 40.0  # left standing (e.g. the board reset mid-flip)
+        a.angles[1] = 40.0  # plate off its flat switch: only the flip cares
         a.send("MOVE 2 2 180 15")
         self.clock.t += 0.7 + 0.5 + 0.01
         a.poll()
         a.send("TURN 3 0 1 1000")
-        self.assertEqual(a.poll(), ["NAK 3 FLIP_NOT_LEVEL"])
+        self.assertEqual(a.poll(), ["ACK 3"])
 
     def test_flip_turn_time_is_capped(self):
         a = self.arduino
@@ -328,7 +328,7 @@ class BusTests(unittest.TestCase):
         self.assertEqual((done["outcome"], done["angle"]), ("REACHED", 25))
         self.assertEqual(self.bus.status()[2]["angle"], 25)
         flip = self.bus.turn("flip", 1, degrees=180)
-        self.assertEqual(flip["nominal_ms"], 3400)
+        self.assertEqual((flip["nominal_ms"], flip["limit_ms"]), (3400, 5100))  # cap 1.5x: the end switch stops it
         self.assertEqual(self.bus.poll()[0]["event"], "ack")  # held: the flip is allowed
 
     def test_silent_host_stops_motions(self):

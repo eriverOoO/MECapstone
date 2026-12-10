@@ -203,7 +203,7 @@ class Panel:
 
         camera = ttk.Frame(self.parent, padding=(16, 6, 16, 0))
         camera.pack(fill="x")
-        self.camera_check = ttk.Checkbutton(camera, text="각도 버튼을 카메라로 정지", variable=self.camera_stop,
+        self.camera_check = ttk.Checkbutton(camera, text="각도 버튼: 목표 방향까지 돌리기 (카메라)", variable=self.camera_stop,
                                             command=self.refresh_buttons)
         self.camera_check.pack(side="left")
         ttk.Label(camera, textvariable=self.camera_text).pack(side="left", padx=10)
@@ -451,7 +451,11 @@ class Panel:
         return self.camera_stop.get() and motor in self.vision_motors
 
     def turn_angle(self, motor: str, angle: int, sign: str) -> None:
-        self.send(f"{'vturn' if self.uses_camera(motor) else 'turn'} {motor} {angle} {sign}")
+        if self.uses_camera(motor):
+            # camera stop: turn this way until the card is at the target direction (no lap limit; 60 s safety cap)
+            self.send(f"vturn {motor} 3600 {sign}")
+        else:
+            self.send(f"turn {motor} {angle} {sign}")
 
     def set_vision(self, motors: list[str], name: str | None = None) -> None:
         self.vision_motors = list(motors)

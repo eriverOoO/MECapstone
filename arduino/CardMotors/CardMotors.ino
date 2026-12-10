@@ -8,7 +8,7 @@
 //   TURN <id> <motor> <dir> <max_ms>    continuous motors (0 table, 1 flip)
 //   MOVE <id> <motor> <angle> <step_ms> positional motor (2 align arm), 0..180 deg
 //        -> ACK <id> | NAK <id> ARGS|BUSY|TYPE|ESTOP|NOT_HELD|NOT_RELEASED|ARM_BUSY|
-//                                FLIP_NOT_LEVEL|SWITCH_FAULT|AT_SWITCH
+//                                SWITCH_FAULT|AT_SWITCH (flip only)
 //        later: DONE <id> <motor> TIMEOUT|STOPPED|REACHED|ESTOP|HOST_LOST <run_ms> [<angle>]
 //        a flip TURN ends REACHED at its end switch, TIMEOUT if <max_ms> came first
 //   STOP <id> / STOP                    ramp that motion / every motion down (normal stop)
@@ -58,7 +58,7 @@
 //   and ends REACHED. <max_ms> is only the cap: hitting it means the switch was never reached.
 //   Refused: the target switch already pressed (NAK AT_SWITCH: a broken wire must not look like
 //   a finished flip), both switches pressed (NAK SWITCH_FAULT: one of them is broken).
-//   The table turns only while the flat switch is pressed (NAK FLIP_NOT_LEVEL).
+//   The switches only gate the flip itself: the table and the arm ignore them.
 // - A flip turn is capped at MAX_FLIP_MS (it holds the card; a missed switch must not
 //   spin it for a minute).
 #include <EEPROM.h>
@@ -88,7 +88,7 @@ constexpr unsigned long HOST_TIMEOUT_MS = 1000; // host sends HB every 250 ms
 constexpr uint8_t FLAT_SWITCH_PIN = 22;     // flip plate flat (home): NC microswitch C -> GND, NC -> pin
 constexpr uint8_t FLIPPED_SWITCH_PIN = 24;  // flip plate turned over (+180); 23 did not read on this board
 constexpr int FLIP_OUT_DIR = 1;             // TURN flip dir that runs toward the flipped switch
-constexpr unsigned long SWITCH_DEBOUNCE_MS = 5;
+constexpr unsigned long SWITCH_DEBOUNCE_MS = 30;  // a reading must hold this long (loose contacts / servo noise glitch HIGH = "pressed")
 constexpr int LATCH_ADDR = 0;               // EEPROM byte: LATCH_ON = kill latched
 constexpr uint8_t LATCH_ON = 0xA5;
 constexpr int PINS_ADDR = 2;                // EEPROM: PINS_SAVED, then one pin per motor
@@ -370,12 +370,8 @@ void beginTurn(long id, long motor, long dir, long limitMs) {
     nak(id, F("NOT_RELEASED"));
     return;
   }
-  if (switchFault()) {
+  if (motor == FLIP && switchFault()) {
     nak(id, F("SWITCH_FAULT"));
-    return;
-  }
-  if (motor == TABLE && !flatSwitch.pressed) {
-    nak(id, F("FLIP_NOT_LEVEL"));
     return;
   }
   if (motor == FLIP && limitMs > static_cast<long>(MAX_FLIP_MS)) {

@@ -305,11 +305,11 @@ def run_scenario(spec, index, total, auto_cfg, motor_cfg, renderer, emit, seed):
                 log.append(f"{clock.t:5.1f}s  펌웨어: 동작 중단 (ESTOP)")
             ctrl.handle_event(event, clock.t)
         obs = world.observe()
-        ctrl.observe(world.stabilize(obs[0]), obs[1], obs[2], clock.t)
+        ctrl.observe(world.stabilize(obs[0]), obs[1], obs[2], clock.t, frame_pose=obs[0])
         if result is None and ctrl.state in ("ALIGNED", "ERROR") or (kill_on and result is None
                                                                        and clock.t > kill_at + 3):
             table, flip, _ = world.angles()
-            error = (world.chip_direction() - 90 + 180) % 360 - 180
+            error = (world.chip_direction() - 180 + 180) % 360 - 180  # exit = chip toward image left (180)
             if kill_on:
                 try:
                     bus.turn("table", 1, degrees=90)
