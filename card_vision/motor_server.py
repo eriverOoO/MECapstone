@@ -61,7 +61,9 @@ def main(argv=None) -> int:
             device = FakeArduino(count)
         else:
             port = find_serial_port() if args.serial == "auto" else args.serial
-            device = SerialLink(port, cfg.get("baud", 115200))
+            # "auto": after a USB replug the board may come back on another ttyACM name
+            device = SerialLink(port, cfg.get("baud", 115200),
+                                find=find_serial_port if args.serial == "auto" else None)
         host, port_number = split_address(args.listen or listen_address(cfg, args.fake))
         log = None if args.quiet else (lambda event: print(json.dumps(event), flush=True))
         # Simulation keeps calibration in memory so the repository's motors.json is not changed.
@@ -82,8 +84,8 @@ def main(argv=None) -> int:
             server.poll(0.005)
     except KeyboardInterrupt:
         pass
-    except OSError as error:  # USB unplugged / serial fault: the firmware heartbeat stops the motors
-        print(f"motor_server: serial link lost: {error}", file=sys.stderr, flush=True)
+    except OSError as error:  # serial fault (an unplugged cable is handled by SerialLink itself)
+        print(f"motor_server: stopped by an error: {error}", file=sys.stderr, flush=True)
         status = 1
     finally:
         camera_stop.set()

@@ -55,3 +55,7 @@ __pycache__/
 .env.*
 !.env.example
 .deps-opencv4/
+
+# Local tools and recordings (arduino-cli download, firmware build, raw camera captures)
+.tools/
+card_vision/*.h264

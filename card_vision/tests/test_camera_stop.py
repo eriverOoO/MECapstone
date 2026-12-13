@@ -29,8 +29,13 @@ def turn_event(turn_id=7, deg=180.0, stop="vision", source="manual", nominal_ms=
 
 
 class ManualVisionTurnsTests(unittest.TestCase):
-    def run_turn(self, deg, speed=13.0, fps=10.0, latency=0.15, ramp=0.25, command_delay=0.05):
-        """The camera sees each frame `latency` late and the card axis only modulo 180."""
+    def run_turn(self, deg, speed=13.0, fps=10.0, latency=0.15, ramp=0.25, command_delay=0.05,
+                 start=30.0, chip=None):
+        """The camera sees each frame `latency` late and the card axis only modulo 180.
+
+        chip: the chip's direction at the start (image angle, 0 = right, 180 = left) for a
+        front card; the frame pose is then FRONT_LEFT/RIGHT near horizontal. None = back card.
+        """
         motors = RecordingMotors()
         manual = ManualVisionTurns(SETTINGS, motors)
         moving_from, stopped_at = 0.02 + 0.35, None  # ACK, then the arm time
@@ -41,13 +46,22 @@ class ManualVisionTurnsTests(unittest.TestCase):
             coast = min(when - stopped_at, ramp)
             return (stopped_at - moving_from) * speed + speed * coast * (1 - coast / (2 * ramp))
 
-        manual.observe(True, 30.0, 0.0)
+        def pose(rotation):
+            if chip is None:
+                return "BACK_HORIZONTAL"
+            direction = (chip + rotation) % 360
+            if min(direction, 360 - direction) < 25:
+                return "FRONT_RIGHT"
+            return "FRONT_LEFT" if abs(direction - 180) < 25 else "UNKNOWN"
+
+        manual.observe(True, start, 0.0, pose(0.0))
         manual.handle_event(turn_event(deg=deg, nominal_ms=deg / 360 * 28000), 0.0)
         manual.handle_event({"event": "ack", "id": 7}, 0.02)
         t, done_sent = 0.0, False
         while t < 60 and not motors.reports:
             t += 1 / fps
-            manual.observe(True, (30.0 + true_rotation(t - latency)) % 180.0, t)
+            seen = true_rotation(t - latency)
+            manual.observe(True, (start + seen) % 180.0, t, pose(seen))
             if motors.stops and stopped_at is None:
                 stopped_at = t + command_delay
             if stopped_at is not None and not done_sent and t >= stopped_at + ramp + 0.35:
@@ -55,15 +69,31 @@ class ManualVisionTurnsTests(unittest.TestCase):
                 done_sent = True
         return motors, true_rotation(1e9)
 
-    def test_180_and_360_stop_near_target_and_report_measurement(self):
-        for deg in (180.0, 360.0):
-            with self.subTest(deg=deg):
-                motors, actual = self.run_turn(deg)
-                self.assertEqual(motors.stops, [7])
-                self.assertAlmostEqual(actual, deg, delta=6.0)
-                report = motors.reports[0]
-                self.assertEqual(report["stop_reason"], "vision_target")
-                self.assertAlmostEqual(report["rotated_deg"], actual, delta=3.0)  # camera agrees with reality
+    def test_back_card_stops_when_horizontal_and_reports_measurement(self):
+        motors, actual = self.run_turn(360.0, start=30.0)
+        self.assertEqual(motors.stops, [7])
+        self.assertAlmostEqual(actual, 150.0, delta=6.0)  # 30 deg -> horizontal (180)
+        report = motors.reports[0]
+        self.assertEqual(report["stop_reason"], "target_reached")
+        self.assertAlmostEqual(report["rotated_deg"], actual, delta=3.0)  # camera agrees with reality
+
+    def test_front_card_passes_the_wrong_side_and_stops_with_chip_on_target(self):
+        # chip starts at 210 deg: horizontal first with the chip right (wrong), then left (target)
+        motors, actual = self.run_turn(360.0, start=30.0, chip=210.0)
+        self.assertEqual(motors.reports[0]["stop_reason"], "target_reached")
+        self.assertAlmostEqual(actual, 330.0, delta=6.0)
+        motors, actual = self.run_turn(360.0, start=30.0, chip=30.0)  # chip right after 150: left
+        self.assertAlmostEqual(actual, 150.0, delta=6.0)
+
+    def test_card_already_horizontal_leaves_first(self):
+        motors, actual = self.run_turn(360.0, start=2.0)
+        self.assertEqual(motors.reports[0]["stop_reason"], "target_reached")
+        self.assertAlmostEqual(actual, 178.0, delta=6.0)
+
+    def test_the_degrees_are_only_the_most_it_turns(self):
+        motors, actual = self.run_turn(90.0, start=30.0)  # horizontal is 150 away
+        self.assertEqual(motors.reports[0]["stop_reason"], "vision_target")
+        self.assertAlmostEqual(actual, 90.0, delta=6.0)
 
     def test_ignores_timed_and_auto_turns(self):
         motors = RecordingMotors()
@@ -157,7 +187,7 @@ class ServerCameraStopTests(unittest.TestCase):
                                              "stop": "vision"})["ok"])
         self.assertFalse(self.panel.request(parse_text_command("vturn flip 180 +"))["ok"])
 
-    def test_camera_stops_a_panel_turn_at_180(self):
+    def test_camera_stops_a_panel_turn_at_the_target(self):
         camera = self.camera()
         self.addCleanup(camera.close)
         manual = ManualVisionTurns(SETTINGS, camera)
@@ -184,8 +214,8 @@ class ServerCameraStopTests(unittest.TestCase):
         done = self.wait_for("done", id=turn["id"])
         self.assertEqual(done["outcome"], "STOPPED")  # the camera, not the time limit, ended it
         measured = self.wait_for("measured", id=turn["id"])
-        self.assertEqual(measured["stop_reason"], "vision_target")
-        self.assertAlmostEqual(self.arduino.angles[0], 180.0, delta=12.0)
+        self.assertEqual(measured["stop_reason"], "target_reached")
+        self.assertAlmostEqual(self.arduino.angles[0], 160.0, delta=12.0)  # card at 20 deg -> horizontal
         self.assertAlmostEqual(measured["rotated_deg"], self.arduino.angles[0], delta=3.0)
 
     def test_camera_leaving_stops_its_turn_at_once(self):

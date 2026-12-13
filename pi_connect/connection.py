@@ -21,7 +21,7 @@ PREVIEWS = {"vision": "영상 + 카드 판별", "auto": "영상 + 판별 + 모�
             "camera": "영상만 · 비교 측정", "raw": "기본 카메라 스트림"}
 DEFAULT_PROJECT_DIR = "MECapstone/card_vision"
 PROFILES = {
-    "wifi": {"host": "raspberrypi.local", "user": "", "port": "22", "source": ""},
+    "wifi": {"host": "Raspberry5.local", "user": "", "port": "22", "source": ""},
     "usb": {"host": "10.12.194.1", "user": "", "port": "22", "source": ""},
     "ethernet": {"host": "", "user": "", "port": "22", "source": ""},
 }

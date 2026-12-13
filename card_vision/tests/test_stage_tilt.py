@@ -11,6 +11,7 @@ from tools import generate_demo as demo
 from tools.calibrate_stage import find_card, homography_for
 
 CONFIG = load_config("config_turntable.yaml")
+CONFIG["card"]["min_area_fraction"] = 0.020  # the synthetic scenes draw smaller cards than the rig
 SQUASH = 0.8  # image y = stage y x cos(~37 deg)
 
 

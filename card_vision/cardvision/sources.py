@@ -98,7 +98,7 @@ class CameraSource:
 class PiCameraSource:
     """Optional adapter; requires Picamera2 on Raspberry Pi OS."""
     def __init__(self, width: int, height: int | None = None, *, low_latency: bool = False,
-                 autofocus: bool = False):
+                 autofocus: bool = False, lens_position: float | None = None):
         from picamera2 import Picamera2
         import time
         self.camera = Picamera2()
@@ -106,11 +106,17 @@ class PiCameraSource:
         self.camera.configure(self.camera.create_video_configuration(
             main={"size": (width, height if height is not None else width * 3 // 4), "format": "RGB888"},
             queue=not low_latency))
+        self.camera.start()
         if autofocus and "AfMode" in self.camera.camera_controls:
             from libcamera import controls
 
-            self.camera.set_controls({"AfMode": controls.AfModeEnum.Continuous})
-        self.camera.start()
+            # Focus once, then hold it: continuous AF keeps hunting on the stage, which changes the
+            # card's sharpness and size frame to frame (angle jitter, chip flicker).
+            if lens_position is not None:
+                self.camera.set_controls({"AfMode": controls.AfModeEnum.Manual, "LensPosition": float(lens_position)})
+            else:
+                self.camera.set_controls({"AfMode": controls.AfModeEnum.Auto})
+                self.camera.autofocus_cycle()
         self.index, self.fps, self.started = 0, 30.0, time.monotonic()
 
     def read(self) -> tuple[bool, np.ndarray | None, int, float]:
