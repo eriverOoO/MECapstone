@@ -94,7 +94,7 @@ auto:                          # live_preview.py --motors: vision auto mode (mot
   arm_seconds: 0.35            # firmware NEUTRAL_MS before a motor starts
   settle_seconds: 0.6          # frames read before DONE + this are not used for decisions
   pose_timeout_seconds: 10     # no stable pose this long after a move -> ERROR
-  max_moves: 12                # per card (back card: turn, hold, flip, flip back, release, half turn + corrections)
+  max_moves: 26                # per card (back card: turn, hold, flip, flip back, release, half turn + corrections, eject: hold, flip, release, hold, flip back, release)
   card_gone_frames: 10         # frames without a card that count as "card removed"
   card_hold_frames: 8          # shorter gaps are missed detections: keep the last angle (card can't vanish)
   card_present_frames: 5       # frames with a card before pre_steps start

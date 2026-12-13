@@ -12,8 +12,12 @@ card horizontal, chip toward the exit (FRONT_LEFT = image left, 180 deg).
                horizontal and the chip not on the other side) -> arm hold -> arm home -> done
   no chip (back):  table turns the short way until the long axis is horizontal -> arm hold
                -> flip out (end switch) -> look: the chip side seen from the other side
-               -> flip back (end switch) -> arm home -> remember where the chip is now
-               (flip_mirror of what was seen) -> table half turn if that is not the exit -> done
+               -> (no chip seen within pose_timeout_seconds: assume it is on the wrong side)
+               flip back (end switch) -> arm home -> remember where the chip is now
+               (flip_mirror of what was seen) -> table half turn if that is not the exit
+  back card, once its chip is at the exit: eject = arm hold -> flip out -> arm home (the
+               card drops through the plate) -> arm hold (the firmware flips only while it holds)
+               -> flip back -> arm home -> done
   A tilted card has no pose yet: the table first turns it horizontal, then it is decided.
   The flip plate stops at its end switches (firmware); a flip that ends without reaching
   its switch (time cap) is an error.
@@ -36,7 +40,7 @@ WATCH_INTERVAL_S = 0.3  # "watching" to motor_server at most this often (it stop
 POSES = ("FRONT_UP", "FRONT_DOWN", "FRONT_LEFT", "FRONT_RIGHT", "BACK_VERTICAL", "BACK_HORIZONTAL")
 DEFAULTS = {"limit_factor": 1.4, "stop_lead_deg": 4.0, "max_frame_step_deg": 45.0,
             "max_tracking_gap_seconds": 0.6, "arm_seconds": 0.35, "settle_seconds": 0.6,
-            "pose_timeout_seconds": 10.0, "max_moves": 12, "card_gone_frames": 10,
+            "pose_timeout_seconds": 10.0, "max_moves": 26, "card_gone_frames": 10,
             "card_hold_frames": 8, "card_present_frames": 5, "done_margin_seconds": 3.0,
             "flip_limit_factor": 1.5}
 FLIP_OUT_DIR = 1  # firmware: flip dir 1 runs to the flipped end switch, -1 back to the flat one
@@ -413,6 +417,9 @@ class AutoController:
                 self.queue = list(cfg["pre_steps"][1:])
                 self._run(cfg["pre_steps"][0], now)
             return
+        if self.phase == "eject":  # the card has dropped: the cycle is over
+            self._aligned("ejected", now)
+            return
         if self.phase == "done":  # front card: held and released at the exit direction
             self._aligned(cfg["target_pose"], now)
             return
@@ -427,7 +434,10 @@ class AutoController:
             if self.peek_votes[seen] - self.peek_votes[OPPOSITE[seen]] >= PEEK_VOTES:
                 self._peeked(seen, now)
             elif timed_out:
-                self._fail("flip_showed_no_chip_side", now)
+                # no chip seen: go on with the rest anyway; the chip side is unknown, so the table
+                # always makes the half turn and the card is ejected the same way
+                self._emit("chip_not_found", votes=dict(self.peek_votes), t=now)
+                self._flip_back(OPPOSITE[cfg["target_pose"]], now)
             return
         if timed_out:
             self._fail("no_stable_pose", now)
@@ -471,13 +481,18 @@ class AutoController:
             elif not horizontal:
                 self._axis_turn(0.0, now)
             else:
-                self._aligned(pose, now)
+                self._eject(pose, now)
 
     def _peeked(self, seen: str, now: float) -> None:
         """Flipped: remember where the chip will be once flipped back, then flip back and release."""
         cfg = self.cfg
-        self.remembered = MIRRORS[cfg["flip_mirror"]][seen]
-        self._emit("chip_found", seen=seen, votes=dict(self.peek_votes), remembered=self.remembered, t=now)
+        remembered = MIRRORS[cfg["flip_mirror"]][seen]
+        self._emit("chip_found", seen=seen, votes=dict(self.peek_votes), remembered=remembered, t=now)
+        self._flip_back(remembered, now)
+
+    def _flip_back(self, remembered: str, now: float) -> None:
+        cfg = self.cfg
+        self.remembered = remembered
         self.phase = "back_rotate"
         self.queue = [{"kind": "position", "motor": cfg["arm_motor"], "pos": cfg["release_position"]}]
         self._start("switch", cfg["flip_motor"], cfg["flip"]["deg"], cfg["flip"]["return_dir"], now)
@@ -526,6 +541,21 @@ class AutoController:
                 return
             # stop a little early: camera latency and the ramp-down carry it a few degrees further
             self._stop_move("axis_reached", now)
+
+    def _eject(self, pose: str, now: float) -> None:
+        """Back card with its chip at the exit: hold it, flip out, open (it drops through the plate), hold again
+        (the firmware flips only while the arm holds), flip back, open."""
+        cfg = self.cfg
+        self._emit("eject", pose=pose, t=now)
+        self.phase, self.held_quad = "eject", None
+        release = {"kind": "position", "motor": cfg["arm_motor"], "pos": cfg["release_position"]}
+        hold = {"kind": "position", "motor": cfg["arm_motor"], "pos": cfg["hold_position"]}
+        self.queue = [{"kind": "switch", "motor": cfg["flip_motor"], "deg": cfg["flip"]["deg"], "dir": cfg["flip"]["dir"]},
+                      release, hold,
+                      {"kind": "switch", "motor": cfg["flip_motor"], "deg": cfg["flip"]["deg"],
+                       "dir": cfg["flip"]["return_dir"]},
+                      release]
+        self._position(cfg["arm_motor"], cfg["hold_position"], now)
 
     def _aligned(self, pose: str, now: float) -> None:
         self.state, self.reason = "ALIGNED", pose
